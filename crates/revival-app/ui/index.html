@@ -17,8 +17,11 @@
 <main>
   <section id="drop" class="drop" tabindex="0" aria-label="Drop a file here">
     <p class="big">Drop a Director file here</p>
-    <p class="hint">Projectors (.app, .exe, Mac OS 9), .dir, .dxr, .dcr, .cst</p>
-    <button id="choose" class="btn primary" type="button">Choose File…</button>
+    <p class="hint">Projectors (.app, .exe, Mac OS 9), .dir, .dxr, .dcr, .cst, a whole folder, or a CD image (.iso, .toast, .cdr, .dmg)</p>
+    <div class="choose-row">
+      <button id="choose" class="btn primary" type="button">Choose File…</button>
+      <button id="choose-folder" class="btn" type="button">Choose Folder…</button>
+    </div>
   </section>
   <section class="options">
     <label for="encoding">Text encoding</label>

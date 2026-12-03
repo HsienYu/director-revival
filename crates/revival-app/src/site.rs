@@ -14,8 +14,36 @@ const PLAY_HTML: &str = include_str!("../site/play.html");
 const PLAYER_JS: &str = include_str!("../site/player-site.js");
 const PLAYER_CSS: &str = include_str!("../ui/player.css");
 const SITE_CSS: &str = include_str!("../site/site.css");
+const PLAYER_MEDIA: &str = include_str!("../ui/player-media.js");
 /// Our change to dirplayer, shipped with the site as GPL-3.0 asks.
-const DIRPLAYER_PATCH: &str = include_str!("../../../patches/dirplayer/0001-page-scale-mode.patch");
+/// Our changes to dirplayer, applied in order on the pinned commit; they
+/// ship with the site as GPL-3.0 asks (a test checks none is missing).
+const DIRPLAYER_PATCHES: &[(&str, &str)] = &[
+    (
+        "0001-page-scale-mode.patch",
+        include_str!("../../../patches/dirplayer/0001-page-scale-mode.patch"),
+    ),
+    (
+        "0002-quicktime-video.patch",
+        include_str!("../../../patches/dirplayer/0002-quicktime-video.patch"),
+    ),
+    (
+        "0003-castlib-unknown-name-void.patch",
+        include_str!("../../../patches/dirplayer/0003-castlib-unknown-name-void.patch"),
+    ),
+    (
+        "0004-linked-sounds.patch",
+        include_str!("../../../patches/dirplayer/0004-linked-sounds.patch"),
+    ),
+    (
+        "0005-sound-playlist-loops.patch",
+        include_str!("../../../patches/dirplayer/0005-sound-playlist-loops.patch"),
+    ),
+    (
+        "0006-text-fonts.patch",
+        include_str!("../../../patches/dirplayer/0006-text-fonts.patch"),
+    ),
+];
 
 /// Files the site needs from the app bundle.
 pub struct Assets<'a> {
@@ -107,6 +135,81 @@ pub fn build(
     movies: &[SiteMovie],
     assets: &Assets,
 ) -> std::io::Result<PathBuf> {
+    build_with_play(out_dir, title, movies, None, assets)
+}
+
+/// Percent-encode each segment of a relative path for a URL.
+fn encode_rel(rel: &str) -> String {
+    rel.split('/')
+        .map(|seg| {
+            seg.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Copy the files `play/links.json` lists into `<site>/play/` (hard links
+/// where possible) and return the link to the start movie.
+fn add_play(play: &Path, dest: &Path) -> std::io::Result<Option<(String, String)>> {
+    let allow = crate::places::play_allowlist(play)?;
+    let root = play.canonicalize()?;
+    for file in &allow {
+        let rel = file
+            .strip_prefix(&root)
+            .map_err(|_| std::io::Error::other("a play file outside play/"))?;
+        let to = dest.join(rel);
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        if std::fs::hard_link(file, &to).is_err() {
+            std::fs::copy(file, &to)?;
+        }
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("links.json"))?)
+        .map_err(|e| std::io::Error::other(format!("links.json: {e}")))?;
+    let Some(start) = v.get("start").and_then(|s| s.as_str()) else {
+        return Ok(None);
+    };
+    let Ok(start_file) = root.join(start).canonicalize() else {
+        return Ok(None);
+    };
+    if !allow.contains(&start_file) {
+        return Ok(None);
+    }
+    let rel = start_file
+        .strip_prefix(&root)
+        .map_err(|_| std::io::Error::other("start outside play/"))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut href = format!("play.html#movie=play/{}", encode_rel(&rel));
+    if let Some((w, h)) = std::fs::read(&start_file).ok().and_then(|b| {
+        revival_core::riff::Movie::parse(&b)
+            .ok()
+            .and_then(|m| m.stage_size())
+    }) {
+        href.push_str(&format!("&stage={w}x{h}"));
+    }
+    Ok(Some(("Play the whole work".to_owned(), href)))
+}
+
+/// [`build`], and when the export has a playable layout (`play/`, see
+/// `revival_core::play`), carry it into the site with a link that plays the
+/// whole work from its start movie, with video and sound.
+pub fn build_with_play(
+    out_dir: &Path,
+    title: &str,
+    movies: &[SiteMovie],
+    play: Option<&Path>,
+    assets: &Assets,
+) -> std::io::Result<PathBuf> {
     let root = out_dir.canonicalize()?;
     let site = root.join("site");
     let mut sources = Vec::new();
@@ -137,7 +240,13 @@ pub fn build(
             }
             links.push((m.label.clone(), href));
         }
+        if let Some(play) = play
+            && let Some(first) = add_play(play, &scratch.join("play"))?
+        {
+            links.insert(0, first);
+        }
         std::fs::write(scratch.join("index.html"), index_html(title, &links))?;
+        std::fs::write(scratch.join("player-media.js"), PLAYER_MEDIA)?;
         std::fs::write(scratch.join("play.html"), PLAY_HTML)?;
         std::fs::write(scratch.join("player.css"), PLAYER_CSS)?;
         std::fs::write(scratch.join("site.css"), SITE_CSS)?;
@@ -149,15 +258,21 @@ pub fn build(
         // the polyfill asks for an Xtra registry; none of its Xtras are shipped
         std::fs::write(scratch.join("vendor/xtra-registry.json"), "{}\n")?;
         std::fs::write(scratch.join("LICENSE-dirplayer.txt"), assets.license)?;
-        std::fs::write(scratch.join("dirplayer-changes.patch"), DIRPLAYER_PATCH)?;
+        std::fs::create_dir(scratch.join("dirplayer-patches"))?;
+        for (name, text) in DIRPLAYER_PATCHES {
+            std::fs::write(scratch.join("dirplayer-patches").join(name), text)?;
+        }
         std::fs::write(
             scratch.join("NOTICE.txt"),
             format!(
                 "The player in vendor/dirplayer-polyfill.js is dirplayer-rs, licensed under the\n\
 GNU General Public License version 3 (LICENSE-dirplayer.txt).\n\
 Source: {DIRPLAYER_SOURCE}\nCommit: {DIRPLAYER_COMMIT}\n\
-It was built from that commit with scripts/build_dirplayer.sh of Director Revival, with one\n\
-change, included here as dirplayer-changes.patch (Fit, Fill and 1:1 set by the page).\n\
+It was built from that commit with scripts/build_dirplayer.sh of Director Revival, with\n\
+the changes in dirplayer-patches/ applied in order (page-set Fit, Fill and 1:1;\n\
+QuickTime video members; castLib of an unknown name gives VOID; linked\n\
+sound files; sound playlist loops and start times;\n\
+embedded fonts at small sizes, system fonts and Mac Roman text).\n\
 \nThe movies in movie/ belong to their authors.\n"
             ),
         )?;

@@ -20,11 +20,10 @@ fn content_type(p: &Path) -> &'static str {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
-        Some("json") => "application/json",
-        Some("txt") => "text/plain; charset=utf-8",
+        Some("txt" | "patch") => "text/plain; charset=utf-8",
         Some("wasm") => "application/wasm",
-        Some("png") => "image/png",
-        _ => "application/octet-stream",
+        // movies, media and JSON as the app serves them
+        _ => crate::places::content_type(p),
     }
 }
 

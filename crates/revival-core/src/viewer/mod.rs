@@ -178,7 +178,15 @@ fn movie_json(root: &Path, m: &MovieExport, budget: &mut usize) -> String {
         first = false;
         let _ = write!(j, "{{\"path\":{},\"source\":{s}}}", json_string(&rel));
     }
-    j.push_str("]}");
+    j.push(']');
+    // the controls summary (controls.json), as a string the page parses:
+    // the file is read back from disk, so it never becomes code here
+    if let Some(c) = read_capped(&dir.join("controls.json")) {
+        let s = json_string(&c);
+        *budget = budget.saturating_sub(s.len());
+        let _ = write!(j, ",\"controls\":{s}");
+    }
+    j.push('}');
     j
 }
 

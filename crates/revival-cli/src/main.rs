@@ -6,6 +6,7 @@ use revival_core::export::Options;
 use revival_core::paths::safe_file_stem;
 use revival_core::pipeline::{self, Lingo};
 use revival_core::text::{self, Encoding};
+use revival_core::video::VideoConverter;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -25,6 +26,11 @@ Commands:
                               <dir> (default: current directory); existing
                               files are never overwritten.
   export <input> [-o <dir>] [--encoding <label>] [--no-lingo]
+         [--no-linked] [--no-video]
+                              <input> is a projector, movie or cast, a folder
+                              (exported as one project: its loose movies, or
+                              else one projector) or a CD/disk image (.iso,
+                              .toast, .cdr, .dmg; mounted read-only).
                               Export the bitmaps (PNG), text (UTF-8), sounds
                               (WAV), palettes (ACT) and original media files
                               of every movie in <input>, with a manifest.csv
@@ -34,11 +40,20 @@ Commands:
                               a previous export. --encoding sets the text
                               encoding (e.g. big5, shift_jis, macintosh,
                               windows-1252); the default follows the platform
-                              the movie was made on.
+                              the movie was made on. Media linked to external
+                              files is looked for next to <input> and
+                              exported into linked/ (sounds as WAV, video as
+                              H.264 MP4 through a sandboxed ffmpeg);
+                              --no-linked only lists their paths, --no-video
+                              skips the video conversion.
 
 Environment:
   REVIVAL_PROJECTORRAYS       Path to the projectorrays binary (otherwise
-                              looked up next to revival, in vendor/, on PATH)
+                              looked up next to revival, in an app bundle's
+                              Resources, or in vendor/; never on PATH)
+  REVIVAL_FFMPEG              Path to ffmpeg for linked video (otherwise
+                              /opt/homebrew/bin or /usr/local/bin; never
+                              PATH). It must not be writable by others.
 
 Options:
   -h, --help       Show this help
@@ -48,16 +63,8 @@ Options:
 enum Action {
     Help,
     Version,
-    Unpack {
-        input: PathBuf,
-        out_dir: PathBuf,
-    },
-    Export {
-        input: PathBuf,
-        out_dir: PathBuf,
-        encoding: Option<&'static Encoding>,
-        lingo: bool,
-    },
+    Unpack { input: PathBuf, out_dir: PathBuf },
+    Export(Io),
 }
 
 fn utf8(arg: &OsString) -> Result<&str, String> {
@@ -65,25 +72,41 @@ fn utf8(arg: &OsString) -> Result<&str, String> {
         .ok_or_else(|| format!("argument is not valid UTF-8: {}", arg.to_string_lossy()))
 }
 
-/// `<input> [-o <dir>] [--encoding <label>]`, the latter only when allowed.
-fn parse_io(
-    command: &str,
-    args: &[OsString],
-    allow_export_flags: bool,
-) -> Result<(PathBuf, PathBuf, Option<&'static Encoding>, bool), String> {
+/// Parsed `<input> [-o <dir>]` plus the export flags.
+struct Io {
+    input: PathBuf,
+    out_dir: PathBuf,
+    encoding: Option<&'static Encoding>,
+    lingo: bool,
+    linked: bool,
+    video: bool,
+}
+
+/// `<input> [-o <dir>]`, plus `--encoding <label>`, `--no-lingo`,
+/// `--no-linked` and `--no-video` when allowed.
+fn parse_io(command: &str, args: &[OsString], allow_export_flags: bool) -> Result<Io, String> {
     let mut input = None;
-    let mut out_dir = PathBuf::from(".");
-    let mut encoding = None;
-    let mut lingo = true;
+    let mut io = Io {
+        input: PathBuf::new(),
+        out_dir: PathBuf::from("."),
+        encoding: None,
+        lingo: true,
+        linked: true,
+        video: true,
+    };
     let mut rest = args.iter();
     while let Some(a) = rest.next() {
         if allow_export_flags && a == "--no-lingo" {
-            lingo = false;
+            io.lingo = false;
+        } else if allow_export_flags && a == "--no-linked" {
+            io.linked = false;
+        } else if allow_export_flags && a == "--no-video" {
+            io.video = false;
         } else if a == "-o" || a == "--output" {
-            out_dir = rest.next().ok_or("-o needs a directory")?.into();
+            io.out_dir = rest.next().ok_or("-o needs a directory")?.into();
         } else if allow_export_flags && a == "--encoding" {
             let label = utf8(rest.next().ok_or("--encoding needs a label")?)?;
-            encoding = Some(
+            io.encoding = Some(
                 text::encoding_for_label(label)
                     .ok_or_else(|| format!("unknown encoding: {label}"))?,
             );
@@ -93,8 +116,8 @@ fn parse_io(
             return Err(format!("unexpected argument: {}", a.to_string_lossy()));
         }
     }
-    let input = input.ok_or(format!("{command} needs an input file"))?;
-    Ok((input, out_dir, encoding, lingo))
+    io.input = input.ok_or(format!("{command} needs an input file"))?;
+    Ok(io)
 }
 
 fn parse(args: &[OsString]) -> Result<Action, String> {
@@ -105,18 +128,13 @@ fn parse(args: &[OsString]) -> Result<Action, String> {
         "-h" | "--help" => Ok(Action::Help),
         "-V" | "--version" => Ok(Action::Version),
         "unpack" => {
-            let (input, out_dir, _, _) = parse_io("unpack", &args[1..], false)?;
-            Ok(Action::Unpack { input, out_dir })
-        }
-        "export" => {
-            let (input, out_dir, encoding, lingo) = parse_io("export", &args[1..], true)?;
-            Ok(Action::Export {
-                input,
-                out_dir,
-                encoding,
-                lingo,
+            let io = parse_io("unpack", &args[1..], false)?;
+            Ok(Action::Unpack {
+                input: io.input,
+                out_dir: io.out_dir,
             })
         }
+        "export" => Ok(Action::Export(parse_io("export", &args[1..], true)?)),
         other => Err(format!("unknown command or option: {other}")),
     }
 }
@@ -179,27 +197,35 @@ fn unpack(input: &Path, out_dir: &Path) -> Result<usize, String> {
 
 /// Export every movie in `input` through the shared pipeline and print one
 /// line per movie. Returns the number of movies not fully exported.
-fn export_all(
-    input: &Path,
-    out_dir: &Path,
-    encoding: Option<&'static Encoding>,
-    lingo: bool,
-) -> Result<usize, String> {
-    let decompiler = if lingo { Decompiler::locate() } else { None };
-    if lingo && decompiler.is_none() {
+fn export_all(io: &Io) -> Result<usize, String> {
+    let (input, out_dir) = (io.input.as_path(), io.out_dir.as_path());
+    let decompiler = if io.lingo { Decompiler::locate() } else { None };
+    if io.lingo && decompiler.is_none() {
         eprintln!(
             "revival: warning: Lingo not restored: ProjectorRays not found (run scripts/build_projectorrays.sh or set REVIVAL_PROJECTORRAYS)"
         );
     }
-    let request = pipeline::Request {
-        input,
-        out_dir,
-        options: Options { encoding },
-        decompiler,
-        viewer: true,
+    let video = if io.linked && io.video {
+        VideoConverter::locate()
+    } else {
+        None
     };
-    let summary =
-        pipeline::export_input(&request).map_err(|e| format!("{}: {e}", input.display()))?;
+    if io.linked && io.video && video.is_none() {
+        eprintln!(
+            "revival: note: linked video will not be converted: no trusted ffmpeg (install it with Homebrew or set REVIVAL_FFMPEG)"
+        );
+    }
+    // a file, a folder (one project) or a disc image (mounted read-only
+    // until the export is done)
+    let source = pipeline::open_source(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let options = Options {
+        encoding: io.encoding,
+        ..Options::default()
+    };
+    let linking = io.linked.then_some(pipeline::Linking { root: None, video });
+    let summary = source
+        .export(out_dir, &options, decompiler, linking)
+        .map_err(|e| format!("{}: {e}", input.display()))?;
     for m in &summary.movies {
         let lingo_note = match &m.lingo {
             Lingo::Off => String::new(),
@@ -262,12 +288,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Action::Unpack { input, out_dir }) => finish(unpack(&input, &out_dir)),
-        Ok(Action::Export {
-            input,
-            out_dir,
-            encoding,
-            lingo,
-        }) => finish(export_all(&input, &out_dir, encoding, lingo)),
+        Ok(Action::Export(io)) => finish(export_all(&io)),
         Err(msg) => {
             eprintln!("revival: {}\n\n{USAGE}", text::for_terminal(&msg, 4000));
             ExitCode::from(2)

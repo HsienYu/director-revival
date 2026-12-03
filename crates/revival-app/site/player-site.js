@@ -95,7 +95,9 @@
     var hash = location.hash.replace(/^#/, "");
     var movie = /(?:^|&)movie=([^&]*)/.exec(hash);
     var rel = movie ? decodeURIComponent(movie[1]) : "";
-    if (!/^movie\/[A-Za-z0-9._ ()\-]+\.(dir|dxr|dcr|cst|cxt|cct)$/i.test(rel) || /\.\./.test(rel)) {
+    // movie/<file> (one movie) or play/<path> (the playable layout of a
+    // project); relative to this page, no "..", no backslashes
+    if (!/^(movie|play)\/([^\/\\\u0000-\u001f]+\/)*[^\/\\\u0000-\u001f]+\.(dir|dxr|dcr|cst|cxt|cct)$/i.test(rel) || /(^|\/)\.\.?(\/|$)/.test(rel)) {
       showMessage("No movie to play. Choose one under All movies.", null);
       return;
     }

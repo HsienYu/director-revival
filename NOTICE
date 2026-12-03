@@ -32,8 +32,17 @@ Third-party code and knowledge used by this project:
   scripts/build_dirplayer.sh into crates/revival-app/ui/vendor/ and embedded
   in the app. An app build that includes it is subject to the GPL-3.0; the
   tool is private and not distributed (user decision, 2026-12-02).
-  Modified by patches/dirplayer/0001-page-scale-mode.patch (page-driven Fit,
-  Fill and 1:1). Exported static sites carry the player, its licence, this
+  Modified by the patches in patches/dirplayer/, applied in order:
+  0001-page-scale-mode.patch (page-driven Fit, Fill and 1:1) and
+  0002-quicktime-video.patch (QuickTime video members drawn from page-decoded
+  frames, with a link map for linked files) and
+  0003-castlib-unknown-name-void.patch (castLib of an unknown name gives VOID)
+  and 0004-linked-sounds.patch (sound members whose sound is in an external
+  WAV/AIFF file, fetched by the page) and 0005-sound-playlist-loops.patch
+  (sound playlist entries with loopCount 0, loop regions, start and end times)
+  and 0006-text-fonts.patch (embedded PFR fonts anti-aliased below their
+  bitmap-strike size, system fonts drawn natively under the outline setting,
+  Mac Roman member text in files saved on a Mac). Exported static sites carry the player, its licence, this
   patch and the source commit; publishing a site distributes them.
 
 Test data (downloaded by scripts/, never distributed with this project):

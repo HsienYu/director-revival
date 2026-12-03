@@ -23,6 +23,7 @@ fn request<'a>(input: &'a std::path::Path, out: &'a std::path::Path) -> Request<
         options: Options::default(),
         decompiler: None,
         viewer: true,
+        linking: None,
     }
 }
 
@@ -122,4 +123,65 @@ fn each_exported_movie_keeps_a_playable_copy_of_itself() {
         expected
     );
     std::fs::remove_dir_all(&out).unwrap();
+}
+
+#[test]
+fn linked_files_next_to_the_input_are_exported_with_it() {
+    let Some(src) = common::require_sample("Multilingue/Titre.dir") else {
+        return;
+    };
+    let proj = tempdir("linked-proj");
+    std::fs::copy(&src, proj.join("Titre.dir")).unwrap();
+    // the real linked sound, so the export reaches it by its recorded path
+    let aif = common::require_sample("Multilingue/DATA/SONS/00_Prologue.aif").unwrap();
+    std::fs::create_dir_all(proj.join("DATA/SONS")).unwrap();
+    std::fs::copy(&aif, proj.join("DATA/SONS/00_Prologue.aif")).unwrap();
+    let out = tempdir("linked-out");
+    let input = proj.join("Titre.dir");
+    let mut req = request(&input, &out);
+    req.linking = Some(revival_core::pipeline::Linking::default());
+    let summary = pipeline::export_input(&req).unwrap();
+    let report = summary.movies[0].outcome.as_ref().unwrap();
+    let row = report
+        .rows
+        .iter()
+        .find(|r| r.name == "00_Prologue")
+        .unwrap();
+    assert_eq!(
+        row.file.as_deref(),
+        Some("linked/DATA/SONS/00_Prologue.wav"),
+        "{row:?}"
+    );
+    assert!(out.join("linked/DATA/SONS/00_Prologue.wav").is_file());
+    // without linking the same input only reports the path
+    let out2 = tempdir("linked-off");
+    let summary = pipeline::export_input(&request(&input, &out2)).unwrap();
+    let report = summary.movies[0].outcome.as_ref().unwrap();
+    let row = report
+        .rows
+        .iter()
+        .find(|r| r.name == "00_Prologue")
+        .unwrap();
+    assert_eq!(row.status, "unsupported");
+}
+
+#[test]
+fn the_linked_files_an_input_uses_are_listed_with_their_sizes() {
+    let Some(src) = common::require_sample("Multilingue/Titre.dir") else {
+        return;
+    };
+    let proj = tempdir("linked-list");
+    std::fs::copy(&src, proj.join("Titre.dir")).unwrap();
+    let input = proj.join("Titre.dir");
+    let linking = revival_core::pipeline::Linking::default();
+    assert!(
+        pipeline::linked_files(&input, &linking).is_empty(),
+        "nothing next to it yet"
+    );
+    std::fs::create_dir_all(proj.join("DATA/SONS")).unwrap();
+    std::fs::write(proj.join("DATA/SONS/00_Prologue.aif"), b"12345").unwrap();
+    assert_eq!(
+        pipeline::linked_files(&input, &linking),
+        vec![("DATA/SONS/00_Prologue.aif".to_owned(), 5)]
+    );
 }

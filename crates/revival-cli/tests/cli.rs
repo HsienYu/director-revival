@@ -527,3 +527,38 @@ fn export_writes_a_viewer_page() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("index.html"));
     std::fs::remove_dir_all(&out_dir).ok();
 }
+
+#[test]
+fn export_takes_a_folder_as_one_project() {
+    let Some(root) = sample("Multilingue") else {
+        return;
+    };
+    let out = tempdir("folder");
+    let o = revival(&[
+        s("export"),
+        root.as_os_str(),
+        s("-o"),
+        out.as_os_str(),
+        s("--no-video"),
+        s("--no-lingo"),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = String::from_utf8_lossy(&o.stdout);
+    for name in ["Menu:", "Papillon:", "Titre:"] {
+        assert!(text.contains(name), "{text}");
+    }
+    assert!(out.join("index.html").is_file());
+    assert!(out.join("Titre/linked/DATA/SONS/00_Prologue.wav").is_file());
+}
+
+#[test]
+fn export_explains_a_toast_burn_project() {
+    let Some(toast) = sample("Multilingue/cdrom Papillon multilingue") else {
+        return;
+    };
+    let out = tempdir("toast");
+    let o = revival(&[s("export"), toast.as_os_str(), s("-o"), out.as_os_str()]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("Toast burn project"), "{err}");
+}

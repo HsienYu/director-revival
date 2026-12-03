@@ -21,6 +21,7 @@
   }
   function isImage(p) { return /\.(png|jpe?g|gif|bmp)$/i.test(p || ""); }
   function isAudio(p) { return /\.(wav|mp3|aiff?)$/i.test(p || ""); }
+  function isVideo(p) { return /\.(mp4|m4v)$/i.test(p || ""); }
   function movie() { return DATA.movies[state.movie]; }
 
   function counts(list, key) {
@@ -41,7 +42,7 @@
   function renderTabs() {
     var tabs = $("tabs");
     clear(tabs);
-    [["members", "Members"], ["lingo", "Lingo (" + movie().lingo.length + ")"], ["about", "About"]].forEach(function (t) {
+    [["members", "Members"], ["lingo", "Lingo (" + movie().lingo.length + ")"], ["controls", "Controls"], ["about", "About"]].forEach(function (t) {
       var b = el("button", { role: "tab", "aria-selected": state.tab === t[0] ? "true" : "false" }, t[1]);
       b.addEventListener("click", function () { state.tab = t[0]; render(); });
       tabs.appendChild(b);
@@ -84,7 +85,8 @@
     if (m.file && isImage(m.file)) {
       t.appendChild(el("img", { src: href(movie(), m.file), alt: "", decoding: "async" }));
     } else {
-      var glyph = { field: "T", text: "T", button: "T", sound: "♪", script: "{ }", palette: "▦", filmloop: "▶", shape: "▲" }[m.kind] || "?";
+      var glyph = m.file && isVideo(m.file) ? "video" :
+        ({ field: "T", text: "T", button: "T", sound: "♪", script: "{ }", palette: "▦", filmloop: "▶", shape: "▲" }[m.kind] || "?");
       t.appendChild(el("span", { "class": "glyph" }, glyph));
     }
     return t;
@@ -134,6 +136,40 @@
     c.appendChild(wrap);
   }
 
+  // what the viewer can do: mouse, keyboard, pointer and timer inputs read
+  // from the restored Lingo (controls.json, embedded as a string)
+  function renderControls(c) {
+    var m = movie();
+    var box = el("div", { "class": "about controls" });
+    box.appendChild(el("h2", null, "Controls"));
+    var data = null;
+    if (typeof m.controls === "string") {
+      try { data = JSON.parse(m.controls); } catch (e) { data = null; }
+    }
+    if (!data || !data.controls) {
+      box.appendChild(el("p", { "class": "summary" }, "No controls were found. They are read from the restored Lingo; without ProjectorRays there is none."));
+      c.appendChild(box);
+      return;
+    }
+    box.appendChild(el("p", { "class": "summary" }, String(data.summary || "")));
+    var labels = { mouse: "Mouse", keyboard: "Keyboard", pointer: "Pointer", timer: "Timer" };
+    var table = el("table", { "class": "controls-table" });
+    var head = el("tr");
+    ["Input", "Event", "Keys", "What it does", "Script"].forEach(function (h) { head.appendChild(el("th", null, h)); });
+    table.appendChild(head);
+    data.controls.forEach(function (k) {
+      var tr = el("tr");
+      tr.appendChild(el("td", null, labels[k.device] || String(k.device)));
+      tr.appendChild(el("td", null, String(k.event || "")));
+      tr.appendChild(el("td", null, (k.keys || []).join(", ")));
+      tr.appendChild(el("td", null, (k.actions || []).join("; ") || "-"));
+      tr.appendChild(el("td", null, String(k.script || "") + (k.scope === "behavior" ? " (on sprites)" : "")));
+      table.appendChild(tr);
+    });
+    box.appendChild(table);
+    c.appendChild(box);
+  }
+
   function renderAbout(c) {
     var m = movie();
     var box = el("div", { "class": "about" });
@@ -157,6 +193,7 @@
     clear(c);
     if (state.tab === "members") { renderMembers(c); }
     else if (state.tab === "lingo") { renderLingo(c); }
+    else if (state.tab === "controls") { renderControls(c); }
     else { renderAbout(c); }
   }
 
@@ -173,6 +210,10 @@
       d.appendChild(pi);
     } else if (m.file && isAudio(m.file)) {
       d.appendChild(el("audio", { controls: "", src: href(movie(), m.file) }));
+    } else if (m.file && isVideo(m.file)) {
+      var pv = el("div", { "class": "preview video" });
+      pv.appendChild(el("video", { controls: "", preload: "metadata", src: href(movie(), m.file) }));
+      d.appendChild(pv);
     } else if (m.text !== undefined) {
       var pt = el("div", { "class": "preview" });
       pt.appendChild(el("pre", null, m.text));
@@ -241,7 +282,7 @@
       var mi = parseInt(params.movie, 10);
       if (mi >= 0 && mi < DATA.movies.length) { state.movie = mi; $("movie").value = String(mi); }
     }
-    if (params.tab === "members" || params.tab === "lingo" || params.tab === "about") { state.tab = params.tab; }
+    if (params.tab === "members" || params.tab === "lingo" || params.tab === "controls" || params.tab === "about") { state.tab = params.tab; }
     if (params.script !== undefined) {
       var n = parseInt(params.script, 10);
       if (n >= 0 && n < movie().lingo.length) { state.script = n; }

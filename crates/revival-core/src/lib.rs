@@ -3,16 +3,22 @@
 pub mod bitmap;
 pub mod cast;
 pub mod container;
+pub mod controls;
 pub mod decompiler;
+pub mod disc;
 mod error;
 pub mod export;
+pub mod linked;
 pub mod media;
 pub mod palette;
 pub mod paths;
 pub mod pipeline;
+pub mod play;
+pub mod project;
 pub mod riff;
 pub mod sound;
 pub mod text;
+pub mod video;
 pub mod viewer;
 
 pub use error::{Error, Result};

@@ -107,3 +107,26 @@ fn the_server_listens_on_loopback_and_serves_the_site() {
     // the same site again reuses the running server
     assert_eq!(start(&root).unwrap(), port);
 }
+
+#[test]
+fn media_and_movies_are_served_with_their_types() {
+    let root = site("types");
+    std::fs::write(root.join("a.mp4"), b"mp4").unwrap();
+    std::fs::write(root.join("s.wav"), b"RIFF").unwrap();
+    std::fs::write(root.join("links.json"), b"{}").unwrap();
+    for (path, kind) in [
+        ("/a.mp4", "video/mp4"),
+        ("/s.wav", "audio/wav"),
+        ("/movie/movie-1.dxr", "application/x-director"),
+        ("/links.json", "application/json"),
+    ] {
+        let r = String::from_utf8_lossy(&handle(&req(path, HOST), &root, HOST)).into_owned();
+        assert!(
+            r.contains(&format!("Content-Type: {kind}")),
+            "{path}: {}",
+            r.lines()
+                .find(|l| l.starts_with("Content-Type"))
+                .unwrap_or("")
+        );
+    }
+}

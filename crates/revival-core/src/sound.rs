@@ -135,3 +135,120 @@ pub fn to_wav(pcm: &Pcm) -> Result<Vec<u8>> {
     w.extend_from_slice(&pcm.samples_le);
     Ok(w)
 }
+
+/// Sample rate from an 80-bit IEEE extended float, if it is a whole number
+/// of a plausible size (1 Hz to 768 kHz).
+fn extended_rate(b: &[u8]) -> Option<u32> {
+    let exp = i32::from(u16::from_be_bytes([*b.first()?, *b.get(1)?]) & 0x7FFF);
+    let mant = u64::from_be_bytes(b.get(2..10)?.try_into().ok()?);
+    if exp == 0x7FFF || mant == 0 || (b[0] & 0x80) != 0 {
+        return None;
+    }
+    let shift = exp - 16383;
+    if !(0..=31).contains(&shift) {
+        return None;
+    }
+    let rate = mant >> (63 - shift);
+    u32::try_from(rate)
+        .ok()
+        .filter(|r| (1..=768_000).contains(r))
+}
+
+/// A whole AIFF or uncompressed AIFF-C file (`NONE`, `sowt`) as a PCM WAV
+/// file: samples become little-endian, 8-bit samples unsigned. Other
+/// AIFF-C compressions are refused with their name. Lengths in the file are
+/// checked against the data; fewer samples than declared are kept as found.
+pub fn aiff_to_wav(data: &[u8]) -> Result<Vec<u8>> {
+    let bad = |why: &str| Error::Unsupported(format!("not a usable AIFF file: {why}"));
+    if data.len() < 12 || &data[0..4] != b"FORM" {
+        return Err(bad("no FORM header"));
+    }
+    let aifc = match &data[8..12] {
+        b"AIFF" => false,
+        b"AIFC" => true,
+        _ => return Err(bad("not AIFF or AIFF-C")),
+    };
+    let form_end = (u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize)
+        .saturating_add(8)
+        .min(data.len());
+    let mut comm = None;
+    let mut ssnd = None;
+    let mut at = 12usize;
+    while at + 8 <= form_end {
+        let id = &data[at..at + 4];
+        let len =
+            u32::from_be_bytes([data[at + 4], data[at + 5], data[at + 6], data[at + 7]]) as usize;
+        let body_start = at + 8;
+        let body_end = body_start
+            .checked_add(len)
+            .ok_or_else(|| bad("chunk length overflows"))?;
+        if body_end > form_end {
+            if id == b"SSND" {
+                // a truncated sound chunk: keep the samples that are there
+                ssnd = Some(&data[body_start..form_end]);
+                break;
+            }
+            return Err(bad("a chunk runs past the end of the file"));
+        }
+        let body = &data[body_start..body_end];
+        match id {
+            b"COMM" => comm = Some(body),
+            b"SSND" => ssnd = Some(body),
+            _ => {}
+        }
+        at = body_end + (len & 1);
+    }
+    let comm = comm.ok_or_else(|| bad("no COMM chunk"))?;
+    let ssnd = ssnd.ok_or_else(|| bad("no SSND chunk"))?;
+    if comm.len() < 18 {
+        return Err(bad("COMM chunk too short"));
+    }
+    let channels = u16::from_be_bytes([comm[0], comm[1]]);
+    let frames = u32::from_be_bytes([comm[2], comm[3], comm[4], comm[5]]);
+    let bits = u16::from_be_bytes([comm[6], comm[7]]);
+    let rate = extended_rate(&comm[8..18]).ok_or_else(|| bad("unusable sample rate"))?;
+    let little = if aifc {
+        match comm.get(18..22) {
+            Some(b"NONE") => false,
+            Some(b"sowt") => true,
+            Some(other) => {
+                return Err(Error::Unsupported(format!(
+                    "compressed AIFF-C ({}) is not supported",
+                    String::from_utf8_lossy(other)
+                )));
+            }
+            None => return Err(bad("AIFF-C without a compression type")),
+        }
+    } else {
+        false
+    };
+    if channels == 0 || channels > 32 {
+        return Err(bad("channel count"));
+    }
+    if bits == 0 || bits > 32 {
+        return Err(bad("sample size"));
+    }
+    if ssnd.len() < 8 {
+        return Err(bad("SSND chunk too short"));
+    }
+    let offset = u32::from_be_bytes([ssnd[0], ssnd[1], ssnd[2], ssnd[3]]) as usize;
+    let samples = ssnd.get(8usize.saturating_add(offset)..).unwrap_or(&[]);
+    let bytes_per = usize::from(bits.div_ceil(8));
+    let frame = bytes_per * usize::from(channels);
+    let declared = (frames as usize).saturating_mul(frame);
+    let take = samples.len().min(declared) / frame * frame;
+    if take == 0 {
+        return Err(bad("no samples"));
+    }
+    let mut pcm = Vec::with_capacity(take);
+    for s in samples[..take].chunks_exact(bytes_per) {
+        match (bytes_per, little) {
+            (1, _) => pcm.push(s[0] ^ 0x80),
+            (_, true) => pcm.extend_from_slice(s),
+            (_, false) => pcm.extend(s.iter().rev()),
+        }
+    }
+    let mut out = wav_header(pcm.len(), rate, channels, (bytes_per * 8) as u16)?;
+    out.extend(pcm);
+    Ok(out)
+}

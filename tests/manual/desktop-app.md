@@ -23,6 +23,10 @@ The logic the app runs is tested automatically: the export pipeline (`crates/rev
 | 11 | Remove from Library (click twice), then quit and reopen | The card is gone and stays gone; the folder is still in Documents |
 | 12 | Export Static Site, then Preview Site | The browser opens http://127.0.0.1:<port>/; the page lists the movie; clicking it plays it with correct text |
 | 12b | In the previewed site, move the pointer to the top edge; try Fit, Fill, 1:1 and Full Screen; click a pedestrian in each | The toolbar appears only near the top; the stage scales; clicks hit what is under the pointer |
+| 14 | Drop the folder `samples/Multilingue` | One card "Multilingue" with Menu, Papillon and Titre; Papillon shows 69 linked media exported; Open Viewer plays a linked sound (WAV) and a video (MP4) |
+| 15 | Drop `samples/Multilingue/cdrom Papillon multilingue` | "Could not export": it is a Toast burn project; use the folder instead |
+| 16 | Make an image (`hdiutil makehybrid -iso -joliet -hfs -o /tmp/p.iso samples/Multilingue`) and drop it | Exported like the folder; afterwards `hdiutil info` lists no revival-mnt volume |
+| 12c | Re-export Multilingue, Export Static Site, Preview Site, click "Play the whole work" | Menu starts; choosing a language reaches Papillon with video, voice and music; the menu text is readable |
 | 13 | Play until a Lingo error stops the movie (if one happens) | A message at the bottom names the error; `player.log` has it |
 
 ## Evidence, 2026-12-02 (Claude Code)

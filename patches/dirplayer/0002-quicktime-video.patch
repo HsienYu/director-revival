@@ -1,0 +1,1228 @@
+diff --git a/vm-rust/src/lib.rs b/vm-rust/src/lib.rs
+index a5fd98f..15e5da2 100644
+--- a/vm-rust/src/lib.rs
++++ b/vm-rust/src/lib.rs
+@@ -1553,6 +1553,75 @@ pub fn update_flash_frame(sprite_num: i32, width: u32, height: u32, rgba_data: &
+     }
+ }
+ 
++/// Install the page's link map (the `links.json` document, or its "links"
++/// object): recorded file path -> playable URL, kind, duration. Safe to call
++/// at any time, before or after a movie starts; QuickTime members read their
++/// duration from it lazily. Returns the entry count, or -1 when the JSON is
++/// invalid (the previous map is kept).
++#[wasm_bindgen]
++pub fn set_link_map(json: &str) -> i32 {
++    match player::video::set_link_map_json(json) {
++        Ok(n) => n as i32,
++        Err(e) => {
++            warn!("set_link_map: {}", e);
++            -1
++        }
++    }
++}
++
++/// JSON list of the sprites currently showing a QuickTime member:
++/// `[{ "sprite", "url", "path", "time_ticks", "rate", "width", "height" }]`.
++/// `url` is null when the link map has no entry for the member's path.
++#[wasm_bindgen]
++pub fn get_video_sprites() -> String {
++    unsafe {
++        match player::PLAYER_OPT.as_mut() {
++            Some(player) => player::video::video_sprites_json(player),
++            None => "[]".to_string(),
++        }
++    }
++}
++
++/// Receive a decoded video frame for a QuickTime sprite from the page and
++/// store it as that sprite's bitmap; the renderers draw it into the sprite
++/// rect like a Flash frame.
++#[wasm_bindgen]
++pub fn update_video_frame(sprite_num: i32, width: u32, height: u32, rgba_data: &[u8]) {
++    use player::bitmap::bitmap::{Bitmap, PaletteRef, get_system_default_palette};
++
++    // Bound the dimensions before multiplying (usize is 32-bit on wasm32).
++    let in_range = width > 0 && height > 0 && width <= 4096 && height <= 4096;
++    if !in_range || rgba_data.len() != (width as usize) * (height as usize) * 4 {
++        warn!(
++            "update_video_frame: bad frame {}x{} with {} bytes",
++            width, height, rgba_data.len()
++        );
++        return;
++    }
++    let mut bitmap = Bitmap::new(
++        width as u16,
++        height as u16,
++        32,
++        32,
++        8,
++        PaletteRef::BuiltIn(get_system_default_palette()),
++    );
++    bitmap.data = rgba_data.to_vec();
++    bitmap.use_alpha = true;
++    unsafe {
++        if let Some(player) = player::PLAYER_OPT.as_mut() {
++            let key = sprite_num as i16;
++            if let Some(&existing_ref) = player.video_frame_buffers.get(&key) {
++                player.bitmap_manager.replace_bitmap(existing_ref, bitmap);
++            } else {
++                let bitmap_ref = player.bitmap_manager.add_bitmap(bitmap);
++                player.video_frame_buffers.insert(key, bitmap_ref);
++            }
++            player.stage_dirty = true;
++        }
++    }
++}
++
+ // Flash-to-Lingo callback mechanism
+ #[wasm_bindgen]
+ pub fn trigger_lingo_callback(sprite_num: i32, handler_name: String, args: JsValue) -> bool {
+diff --git a/vm-rust/src/player/cast_member.rs b/vm-rust/src/player/cast_member.rs
+index 5364456..7cc0eda 100644
+--- a/vm-rust/src/player/cast_member.rs
++++ b/vm-rust/src/player/cast_member.rs
+@@ -2920,9 +2920,100 @@ pub enum CastMemberType {
+     PhysXPhysics(PhysXPhysicsMember),
+     Groove3gm(Groove3gmMember),
+     Transition(TransitionMember),
++    QuickTime(QuickTimeMember),
+     Unknown,
+ }
+ 
++/// A QuickTime Xtra member (`#quickTimeMedia`). The movie itself is an
++/// external file; the page decodes the URL the link map gives for
++/// `recorded_path` and pushes frames back (see `player::video`).
++#[derive(Clone)]
++pub struct QuickTimeMember {
++    /// Path as recorded by Director (member-info directory + file name).
++    pub recorded_path: String,
++    pub width: u16,
++    pub height: u16,
++    pub direct_to_stage: bool,
++    pub looping: bool,
++    /// Duration from the link map; None until the map is loaded.
++    pub duration_ticks: Option<u32>,
++    /// Props this slice does not model, stored so a get after a set
++    /// round-trips and the movie's Lingo keeps running.
++    pub extra_props: std::collections::HashMap<String, crate::director::lingo::datum::Datum>,
++}
++
++impl QuickTimeMember {
++    /// True when the CASt specific data names the QuickTime Xtra: a
++    /// big-endian u32 length followed by the Xtra name.
++    pub fn is_quicktime_xtra(raw: &[u8]) -> bool {
++        Self::xtra_name(raw).map_or(false, |n| {
++            n.eq_ignore_ascii_case("quickTimeMedia") || n.eq_ignore_ascii_case("quicktime")
++        })
++    }
++
++    // Offsets come from file data: checked arithmetic and `get` only, so a
++    // crafted length cannot overflow (usize is 32-bit on wasm32) or panic.
++    fn be_u32_at(raw: &[u8], at: usize) -> Option<usize> {
++        let b = raw.get(at..at.checked_add(4)?)?;
++        usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])).ok()
++    }
++
++    fn xtra_name(raw: &[u8]) -> Option<&str> {
++        let n = Self::be_u32_at(raw, 0)?;
++        if n == 0 || n > 64 { return None; }
++        std::str::from_utf8(raw.get(4..4usize.checked_add(n)?)?).ok()
++    }
++
++    /// Width and height from the Xtra's own data block (u32 length, then
++    /// the block, whose last 6 bytes are width, height, depth as BE u16).
++    pub fn parse_size(raw: &[u8]) -> Option<(u16, u16)> {
++        let n = Self::xtra_name(raw)?.len();
++        let off = 4usize.checked_add(n)?;
++        let len = Self::be_u32_at(raw, off)?;
++        let start = off.checked_add(4)?;
++        let end = start.checked_add(len)?;
++        if len < 6 { return None; }
++        let block = raw.get(start..end)?;
++        let tail = block.get(len - 6..len - 2)?;
++        let (w, h) = (
++            u16::from_be_bytes([tail[0], tail[1]]),
++            u16::from_be_bytes([tail[2], tail[3]]),
++        );
++        if w == 0 || h == 0 || w >= 4096 || h >= 4096 { return None; }
++        Some((w, h))
++    }
++
++    pub fn from_chunk(
++        raw: &[u8],
++        member_info: &Option<crate::director::chunks::cast_member_info::CastMemberInfoChunk>,
++    ) -> QuickTimeMember {
++        let recorded_path = member_info
++            .as_ref()
++            .map(|i| crate::player::video::recorded_path(&i.directory, &i.file_name))
++            .unwrap_or_default();
++        let (width, height) = Self::parse_size(raw).unwrap_or((0, 0));
++        QuickTimeMember {
++            recorded_path,
++            width,
++            height,
++            direct_to_stage: false,
++            looping: false,
++            duration_ticks: None,
++            extra_props: std::collections::HashMap::new(),
++        }
++    }
++
++    /// Re-read the duration from the link map (it may arrive after the
++    /// movie started) and return it.
++    pub fn refresh_duration(&mut self) -> Option<u32> {
++        if self.duration_ticks.is_none() {
++            self.duration_ticks = crate::player::video::lookup_link(&self.recorded_path)
++                .and_then(|e| e.duration_ticks);
++        }
++        self.duration_ticks
++    }
++}
++
+ /// A score/puppet transition member. Director stores these as raw member-type 14,
+ /// so they're detected by their transition-shaped specific data rather than the type
+ /// id. `info` carries the built-in effect (Director 11.5 Dictionary `puppetTransition`).
+@@ -2979,6 +3070,7 @@ pub enum CastMemberTypeId {
+     PhysXPhysics,
+     Groove3gm,
+     Transition,
++    QuickTime,
+     Unknown,
+ }
+ 
+@@ -3039,6 +3131,9 @@ impl fmt::Debug for CastMemberType {
+             Self::Groove3gm(_) => {
+                 write!(f, "Groove3gm")
+             }
++            Self::QuickTime(_) => {
++                write!(f, "QuickTime")
++            }
+             Self::Unknown => {
+                 write!(f, "Unknown")
+             }
+@@ -3071,6 +3166,7 @@ impl CastMemberTypeId {
+             // shape get skipped → ShapeID -1 → no 3D world.
+             Self::Groove3gm => Ok("g3d"),
+             Self::Transition => Ok("transition"),
++            Self::QuickTime => Ok("quickTimeMedia"),
+             Self::Unknown => Ok("unknown"),
+         };
+     }
+@@ -3099,6 +3195,7 @@ impl CastMemberType {
+             // No dedicated CastMemberTypeId; transitions are score-driven, not queried
+             // via `the type of member`, so Unknown is adequate here.
+             Self::Transition(_) => CastMemberTypeId::Transition,
++            Self::QuickTime(_) => CastMemberTypeId::QuickTime,
+             Self::Unknown => CastMemberTypeId::Unknown,
+         };
+     }
+@@ -3123,6 +3220,7 @@ impl CastMemberType {
+             Self::PhysXPhysics(_) => "physics",
+             Self::Groove3gm(_) => "groove3gm",
+             Self::Transition(_) => "transition",
++            Self::QuickTime(_) => "quickTimeMedia",
+             _ => "unknown",
+         };
+     }
+@@ -3233,6 +3331,20 @@ impl CastMemberType {
+         };
+     }
+ 
++    pub fn as_quicktime(&self) -> Option<&QuickTimeMember> {
++        match self {
++            Self::QuickTime(data) => Some(data),
++            _ => None,
++        }
++    }
++
++    pub fn as_quicktime_mut(&mut self) -> Option<&mut QuickTimeMember> {
++        match self {
++            Self::QuickTime(data) => Some(data),
++            _ => None,
++        }
++    }
++
+     pub fn as_flash(&self) -> Option<&FlashMember> {
+         return match self {
+             Self::Flash(data) => { Some(data) }
+@@ -5979,9 +6091,20 @@ impl CastMember {
+                     };
+                 }
+ 
+-                // Fallback
+-                Self::log_unknown_ole(number, chunk);
+-                CastMemberType::Unknown
++                // QuickTime Xtra (`#quickTimeMedia`, D7+): a linked external
++                // movie; the page decodes it (see player::video).
++                if QuickTimeMember::is_quicktime_xtra(&chunk.specific_data_raw) {
++                    let qt = QuickTimeMember::from_chunk(&chunk.specific_data_raw, &chunk.member_info);
++                    debug!(
++                        "QuickTime (OLE) member #{} path='{}' {}x{}",
++                        number, qt.recorded_path, qt.width, qt.height
++                    );
++                    CastMemberType::QuickTime(qt)
++                } else {
++                    // Fallback
++                    Self::log_unknown_ole(number, chunk);
++                    CastMemberType::Unknown
++                }
+             }
+             MemberType::Bitmap => {
+                 let mut bitmap_info = chunk.specific_data.bitmap_info().unwrap().clone();
+@@ -6608,6 +6731,14 @@ impl CastMember {
+                 let info = TransitionInfo::from_member_bytes(&chunk.specific_data_raw).unwrap();
+                 CastMemberType::Transition(TransitionMember { info })
+             }
++            _ if QuickTimeMember::is_quicktime_xtra(&chunk.specific_data_raw) => {
++                let qt = QuickTimeMember::from_chunk(&chunk.specific_data_raw, &chunk.member_info);
++                debug!(
++                    "QuickTime member #{} path='{}' {}x{}",
++                    number, qt.recorded_path, qt.width, qt.height
++                );
++                CastMemberType::QuickTime(qt)
++            }
+             _ => {
+                 // Assuming `chunk.member_type` is an enum backed by a numeric ID
+                 // If it's not Copy, clone or cast as needed.
+diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/mod.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/mod.rs
+index 93e6560..44bdf99 100644
+--- a/vm-rust/src/player/handlers/datum_handlers/cast_member/mod.rs
++++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/mod.rs
+@@ -23,3 +23,4 @@ pub mod physx_soa_solver;
+ pub mod physx_helpers;
+ pub mod physx_native;
+ pub mod vector_shape;
++pub mod quicktime;
+diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/quicktime.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/quicktime.rs
+new file mode 100644
+index 0000000..90e2940
+--- /dev/null
++++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/quicktime.rs
+@@ -0,0 +1,93 @@
++use log::debug;
++
++use crate::{
++    director::lingo::datum::Datum,
++    player::{
++        DirPlayer, ScriptError,
++        cast_lib::CastMemberRef,
++        reserve_player_mut,
++        symbols::{builtin::BuiltInSymbol, symbol::Symbol},
++    },
++};
++
++/// Member props of a QuickTime (`#quickTimeMedia`) member. Only the props a
++/// video sprite needs are modelled; any other prop is stored on set and read
++/// back (VOID when never set) instead of raising, so the movie's Lingo keeps
++/// running.
++pub struct QuickTimeMemberHandlers {}
++
++impl QuickTimeMemberHandlers {
++    pub fn get_prop(
++        player: &mut DirPlayer,
++        member_ref: &CastMemberRef,
++        prop: Symbol,
++    ) -> Result<Datum, ScriptError> {
++        let member = player
++            .movie
++            .cast_manager
++            .find_mut_member_by_ref(member_ref)
++            .ok_or_else(|| ScriptError::new("Cast member not found".to_string()))?;
++        let qt = member
++            .member_type
++            .as_quicktime_mut()
++            .ok_or_else(|| ScriptError::new("Cast member is not a QuickTime member".to_string()))?;
++        match prop.into_builtin() {
++            Some(BuiltInSymbol::Duration) => {
++                Ok(Datum::Int(qt.refresh_duration().unwrap_or(0) as i32))
++            }
++            Some(BuiltInSymbol::DirectToStage) => Ok(Datum::Int(qt.direct_to_stage as i32)),
++            Some(BuiltInSymbol::Loop) => Ok(Datum::Int(qt.looping as i32)),
++            Some(BuiltInSymbol::FileName) => Ok(Datum::String(qt.recorded_path.clone())),
++            Some(BuiltInSymbol::Width) => Ok(Datum::Int(qt.width as i32)),
++            Some(BuiltInSymbol::Height) => Ok(Datum::Int(qt.height as i32)),
++            Some(BuiltInSymbol::Rect) => Ok(Datum::Rect(
++                [0.0, 0.0, qt.width as f64, qt.height as f64],
++                0,
++            )),
++            _ => {
++                let key = prop.as_str().to_lowercase();
++                match qt.extra_props.get(&key) {
++                    Some(v) => Ok(v.clone()),
++                    None => {
++                        debug!("QuickTime member: unmodelled prop {} read as VOID", prop);
++                        Ok(Datum::Void)
++                    }
++                }
++            }
++        }
++    }
++
++    pub fn set_prop(
++        member_ref: &CastMemberRef,
++        prop: Symbol,
++        value: Datum,
++    ) -> Result<(), ScriptError> {
++        reserve_player_mut(|player| {
++            let member = player
++                .movie
++                .cast_manager
++                .find_mut_member_by_ref(member_ref)
++                .ok_or_else(|| ScriptError::new("Cast member not found".to_string()))?;
++            let qt = member.member_type.as_quicktime_mut().ok_or_else(|| {
++                ScriptError::new("Cast member is not a QuickTime member".to_string())
++            })?;
++            match prop.into_builtin() {
++                Some(BuiltInSymbol::DirectToStage) => {
++                    qt.direct_to_stage = value.bool_value().unwrap_or(false);
++                }
++                Some(BuiltInSymbol::Loop) => {
++                    qt.looping = value.bool_value().unwrap_or(false);
++                }
++                Some(BuiltInSymbol::FileName) => {
++                    qt.recorded_path = value.string_value()?;
++                    qt.duration_ticks = None;
++                }
++                _ => {
++                    debug!("QuickTime member: storing unmodelled prop {}", prop);
++                    qt.extra_props.insert(prop.as_str().to_lowercase(), value);
++                }
++            }
++            Ok(())
++        })
++    }
++}
+diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
+index 5e11dde..a8208d9 100644
+--- a/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
++++ b/vm-rust/src/player/handlers/datum_handlers/cast_member_ref.rs
+@@ -10,6 +10,7 @@ use super::cast_member::{
+     shockwave3d::Shockwave3dMemberHandlers,
+     sound::SoundMemberHandlers, text::TextMemberHandlers, palette::PaletteMemberHandlers,
+     vector_shape::VectorShapeMemberHandlers,
++    quicktime::QuickTimeMemberHandlers,
+ };
+ 
+ use crate::{
+@@ -890,6 +891,7 @@ impl CastMemberRefHandlers {
+                 FilmLoopMemberHandlers::get_prop(player, cast_member_ref, prop_str)
+             }
+             CastMemberTypeId::Sound => SoundMemberHandlers::get_prop(player, cast_member_ref, prop),
++            CastMemberTypeId::QuickTime => QuickTimeMemberHandlers::get_prop(player, cast_member_ref, prop),
+             CastMemberTypeId::Font => FontMemberHandlers::get_prop(player, cast_member_ref, prop),
+             CastMemberTypeId::Palette => PaletteMemberHandlers::get_prop(player, cast_member_ref, prop),
+             CastMemberTypeId::Shockwave3d => Shockwave3dMemberHandlers::get_prop(player, cast_member_ref, prop),
+@@ -1328,6 +1330,7 @@ impl CastMemberRefHandlers {
+             }),
+             CastMemberTypeId::Bitmap => BitmapMemberHandlers::set_prop(member_ref, prop, value),
+             CastMemberTypeId::Sound => SoundMemberHandlers::set_prop(member_ref, prop, value),
++            CastMemberTypeId::QuickTime => QuickTimeMemberHandlers::set_prop(member_ref, prop, value),
+             CastMemberTypeId::Palette => reserve_player_mut(|player| {
+                 PaletteMemberHandlers::set_prop(player, member_ref, prop, value)
+             }),
+diff --git a/vm-rust/src/player/mod.rs b/vm-rust/src/player/mod.rs
+index 8fef74e..ef1ed45 100644
+--- a/vm-rust/src/player/mod.rs
++++ b/vm-rust/src/player/mod.rs
+@@ -47,6 +47,7 @@ pub mod sprite;
+ pub mod stage;
+ pub mod timeout;
+ pub mod xtra;
++pub mod video;
+ pub mod score_keyframes;
+ pub mod stream_status;
+ pub mod virtual_scripts;
+@@ -410,6 +411,12 @@ pub struct DirPlayer {
+     /// frames simultaneously). Keyed by sprite number; the renderer reads
+     /// `flash_frame_buffers[channel_num]` when drawing a Flash sprite.
+     pub flash_frame_buffers: HashMap<i16, bitmap::manager::BitmapRef>,
++    /// Per-sprite QuickTime frames pushed by the page (`update_video_frame`),
++    /// drawn by the renderers like `flash_frame_buffers`.
++    pub video_frame_buffers: HashMap<i16, bitmap::manager::BitmapRef>,
++    /// Per-sprite QuickTime time model (`movieRate`/`movieTime`), with the
++    /// member it was made for so a member change resets it.
++    pub video_sprite_clocks: HashMap<i16, (CastMemberRef, video::VideoClock)>,
+     /// Whether the lazy-load dispatch has fired for a given (sprite,
+     /// cast_lib, cast_member). Prevents the renderer from triggering
+     /// duplicate `createFlashInstance` calls every frame before the
+@@ -819,6 +826,8 @@ impl DirPlayer {
+             handler_stack_depth: 0,
+             in_frame_script: false,
+             flash_frame_buffers: HashMap::new(),
++            video_frame_buffers: HashMap::new(),
++            video_sprite_clocks: HashMap::new(),
+             flash_sprite_loaded: HashSet::new(),
+             flash_ready_sprites: HashSet::new(),
+             flash_lc_connections: std::collections::HashMap::new(),
+@@ -1953,6 +1962,8 @@ impl DirPlayer {
+         self.sound_manager.stop_all();
+         self.flash_frame_buffers.clear();
+         JsApi::dispatch_flash_reset_all();
++        self.video_frame_buffers.clear();
++        self.video_sprite_clocks.clear();
+         // JS-Lingo runtimes live in a thread_local map, not on the player, so
+         // they survive both this reset and a full player drop — clear them here.
+         crate::player::js_lingo_loader::clear_all_runtimes();
+diff --git a/vm-rust/src/player/score.rs b/vm-rust/src/player/score.rs
+index 25330f7..8083486 100644
+--- a/vm-rust/src/player/score.rs
++++ b/vm-rust/src/player/score.rs
+@@ -3647,6 +3647,22 @@ pub fn sprite_get_prop(
+ ) -> Result<Datum, ScriptError> {
+     // Clear any previous cached ref. Only set for scriptInstanceList.
+     player.last_sprite_prop_ref = None;
++    // QuickTime sprite playhead (Director: movieRate is a float, 1 = normal
++    // speed, 0 = paused, -1 = reverse; movieTime is in ticks). Sprites that
++    // do not show a QuickTime member fall through (behavior properties).
++    match prop_name.into_builtin() {
++        Some(BuiltInSymbol::MovieRate) => {
++            if let Some(rate) = crate::player::video::get_movie_rate(player, sprite_id) {
++                return Ok(Datum::Float(rate));
++            }
++        }
++        Some(BuiltInSymbol::MovieTime) => {
++            if let Some(t) = crate::player::video::get_movie_time(player, sprite_id) {
++                return Ok(Datum::Int(t.round() as i32));
++            }
++        }
++        _ => {}
++    }
+     // Use context-aware sprite lookup to support filmloop behaviors
+     let sprite = get_sprite_in_context(player, sprite_id);
+     match prop_name.into_builtin() {
+@@ -4457,6 +4473,25 @@ pub fn sprite_set_prop(sprite_id: i16, prop_name: Symbol, value: Datum) -> Resul
+     if !in_range {
+         return Ok(());
+     }
++    // QuickTime sprite playhead; see sprite_get_prop.
++    if matches!(
++        prop_name.into_builtin(),
++        Some(BuiltInSymbol::MovieRate | BuiltInSymbol::MovieTime)
++    ) && !matches!(value, Datum::Void)
++    {
++        let v = value.to_float()?;
++        let handled = reserve_player_mut(|player| {
++            if prop_name == BuiltInSymbol::MovieRate {
++                crate::player::video::set_movie_rate(player, sprite_id, v)
++            } else {
++                crate::player::video::set_movie_time(player, sprite_id, v)
++            }
++        });
++        if handled {
++            reserve_player_mut(|player| { player.stage_dirty = true; });
++            return Ok(());
++        }
++    }
+     // Assigning VOID to an appearance property leaves it alone. VOID is not a
+     // value any of these can hold, and Director neither raises nor coerces it
+     // to zero — Merlin's Revenge proves both halves. Its bSpriteParams mirrors
+@@ -6768,6 +6803,19 @@ pub fn get_concrete_sprite_rect(player: &DirPlayer, sprite: &Sprite) -> IntRect
+                 sprite.loc_v - scaled_reg_y + render_height,
+             )
+         }
++        CastMemberType::QuickTime(qt) => {
++            // A video displays at the member's natural size unless the sprite
++            // was explicitly resized, anchored at the member's center (the
++            // default regPoint of a QuickTime member).
++            let (mw, mh) = (qt.width as i32, qt.height as i32);
++            let stretched = sprite.stretch != 0 || sprite.has_size_tweened;
++            let (w, h) = if (stretched || mw <= 0 || mh <= 0) && sprite.width > 0 && sprite.height > 0 {
++                (sprite.width, sprite.height)
++            } else {
++                (mw.max(1), mh.max(1))
++            };
++            IntRect::from_size(sprite.loc_h - w / 2, sprite.loc_v - h / 2, w, h)
++        }
+         CastMemberType::Shockwave3d(w3d) => {
+             let default_rect = w3d.info.default_rect;
+             let member_width = (default_rect.2 - default_rect.0).max(1) as i32;
+diff --git a/vm-rust/src/player/video.rs b/vm-rust/src/player/video.rs
+new file mode 100644
+index 0000000..9470b6a
+--- /dev/null
++++ b/vm-rust/src/player/video.rs
+@@ -0,0 +1,533 @@
++//! QuickTime (`#quickTimeMedia`) video support: the link map that resolves a
++//! member's recorded file path to a playable URL, and a pure time model for a
++//! video sprite (`sprite.movieRate` / `sprite.movieTime`).
++//!
++//! Decoding happens outside the VM: the page polls `get_video_sprites()`,
++//! decodes the URL with a `<video>` element and pushes frames back through
++//! `update_video_frame()`. Nothing here touches the browser, so the model is
++//! unit-tested natively.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++
++/// One entry of the page's link map (`links.json` -> "links").
++#[derive(Clone, Debug, PartialEq)]
++pub struct LinkEntry {
++    pub url: String,
++    pub kind: String,
++    pub duration_ticks: Option<u32>,
++    pub width: Option<u32>,
++    pub height: Option<u32>,
++}
++
++/// Parse a link map. Accepts either the whole `links.json` document (an
++/// object with a "links" member) or the "links" object itself. Keys are
++/// lower-cased so lookups are case-insensitive.
++pub fn parse_link_map(json: &str) -> Result<HashMap<String, LinkEntry>, String> {
++    let value: serde_json::Value =
++        serde_json::from_str(json).map_err(|e| format!("link map is not JSON: {}", e))?;
++    let links = match value.get("links") {
++        Some(l) => l,
++        None => &value,
++    };
++    let obj = links
++        .as_object()
++        .ok_or_else(|| "link map: \"links\" is not an object".to_string())?;
++    let mut out = HashMap::new();
++    for (key, entry) in obj {
++        let url = match entry.get("url").and_then(|u| u.as_str()) {
++            Some(u) => u.to_string(),
++            None => continue,
++        };
++        let as_u32 = |name: &str| {
++            entry
++                .get(name)
++                .and_then(|v| v.as_u64())
++                .and_then(|v| u32::try_from(v).ok())
++        };
++        out.insert(
++            key.to_lowercase(),
++            LinkEntry {
++                url,
++                kind: entry
++                    .get("kind")
++                    .and_then(|k| k.as_str())
++                    .unwrap_or("")
++                    .to_string(),
++                duration_ticks: as_u32("duration_ticks"),
++                width: as_u32("width"),
++                height: as_u32("height"),
++            },
++        );
++    }
++    Ok(out)
++}
++
++/// Split a recorded path (Mac `:`, Windows `\`, or `/` separated) into
++/// lower-case components, dropping empty ones and any `;1` version suffix on
++/// the last component.
++pub fn path_components(recorded: &str) -> Vec<String> {
++    let mut parts: Vec<String> = recorded
++        .split(|c| c == ':' || c == '\\' || c == '/')
++        .filter(|p| !p.is_empty())
++        .map(|p| p.to_lowercase())
++        .collect();
++    if let Some(last) = parts.last_mut() {
++        if let Some(stripped) = last.strip_suffix(";1") {
++            *last = stripped.to_string();
++        }
++    }
++    parts
++}
++
++/// Find the entry for a recorded path, trying its longest tail first.
++pub fn lookup_in<'a>(
++    map: &'a HashMap<String, LinkEntry>,
++    recorded: &str,
++) -> Option<&'a LinkEntry> {
++    let parts = path_components(recorded);
++    for k in (1..=parts.len()).rev() {
++        let key = parts[parts.len() - k..].join("/");
++        if let Some(e) = map.get(&key) {
++            return Some(e);
++        }
++    }
++    None
++}
++
++/// Build a member's recorded path from its member-info directory and file
++/// name. When the file name already carries separators it is used alone.
++pub fn recorded_path(directory: &str, file_name: &str) -> String {
++    let has_sep = |s: &str| s.contains(':') || s.contains('\\') || s.contains('/');
++    if file_name.is_empty() {
++        return directory.to_string();
++    }
++    if directory.is_empty() || has_sep(file_name) {
++        return file_name.to_string();
++    }
++    // Some files record the full path in the directory already.
++    let dir_last = path_components(directory).pop().unwrap_or_default();
++    if dir_last == file_name.to_lowercase() {
++        return directory.to_string();
++    }
++    // Backslash first: a Windows path also has ':' after the drive letter.
++    let sep = if directory.contains('\\') {
++        "\\"
++    } else if directory.contains(':') {
++        ":"
++    } else {
++        "/"
++    };
++    if directory.ends_with(sep) {
++        format!("{}{}", directory, file_name)
++    } else {
++        format!("{}{}{}", directory, sep, file_name)
++    }
++}
++
++thread_local! {
++    // Global rather than on DirPlayer: the page may call set_link_map before
++    // the player exists, and the map must survive `go to movie` switches.
++    static LINK_MAP: RefCell<HashMap<String, LinkEntry>> = RefCell::new(HashMap::new());
++}
++
++/// Replace the global link map. Returns the number of entries.
++pub fn set_link_map_json(json: &str) -> Result<usize, String> {
++    let map = parse_link_map(json)?;
++    let n = map.len();
++    LINK_MAP.with(|m| *m.borrow_mut() = map);
++    Ok(n)
++}
++
++/// Look a recorded path up in the global link map.
++pub fn lookup_link(recorded: &str) -> Option<LinkEntry> {
++    LINK_MAP.with(|m| lookup_in(&m.borrow(), recorded).cloned())
++}
++
++/// Time model of one video sprite. All times are in ticks (1/60 s); the
++/// clock is whatever monotonic tick source the caller uses (`the ticks`).
++#[derive(Clone, Debug, PartialEq)]
++pub struct VideoClock {
++    pub rate: f64,
++    pub base_time_ticks: f64,
++    pub base_clock_ticks: f64,
++    /// None while the duration is unknown (link map not loaded yet): then
++    /// time is only clamped at 0, never pinned to an unknown end.
++    pub duration_ticks: Option<u32>,
++    pub looping: bool,
++}
++
++impl VideoClock {
++    pub fn new(clock: f64, rate: f64, duration_ticks: Option<u32>, looping: bool) -> Self {
++        VideoClock {
++            rate,
++            base_time_ticks: 0.0,
++            base_clock_ticks: clock,
++            duration_ticks,
++            looping,
++        }
++    }
++
++    fn bound(&self, t: f64) -> f64 {
++        match self.duration_ticks {
++            Some(d) if d > 0 => {
++                let d = d as f64;
++                if self.looping {
++                    t.rem_euclid(d)
++                } else {
++                    t.clamp(0.0, d)
++                }
++            }
++            Some(_) => 0.0,
++            None => t.max(0.0),
++        }
++    }
++
++    pub fn time_at(&self, clock: f64) -> f64 {
++        self.bound(self.base_time_ticks + self.rate * (clock - self.base_clock_ticks))
++    }
++
++    fn rebase(&mut self, clock: f64) {
++        self.base_time_ticks = self.time_at(clock);
++        self.base_clock_ticks = clock;
++    }
++
++    pub fn set_rate(&mut self, clock: f64, rate: f64) {
++        self.rebase(clock);
++        self.rate = rate;
++    }
++
++    pub fn set_time(&mut self, clock: f64, time: f64) {
++        self.base_clock_ticks = clock;
++        self.base_time_ticks = self.bound(time);
++    }
++
++    /// Learn the duration (or a changed one) without moving the playhead
++    /// further than the new bounds require.
++    pub fn set_duration(&mut self, clock: f64, duration_ticks: Option<u32>) {
++        if self.duration_ticks == duration_ticks {
++            return;
++        }
++        self.rebase(clock);
++        self.duration_ticks = duration_ticks;
++        self.base_time_ticks = self.bound(self.base_time_ticks);
++    }
++
++    pub fn set_loop(&mut self, clock: f64, looping: bool) {
++        if self.looping == looping {
++            return;
++        }
++        self.rebase(clock);
++        self.looping = looping;
++    }
++}
++
++/// Default rate of a QuickTime sprite that no script has set: Director
++/// starts a video as soon as its sprite appears, unless the member is
++/// "paused at start" (not decoded here).
++pub const DEFAULT_RATE: f64 = 1.0;
++
++fn now_ticks(player: &crate::player::DirPlayer) -> f64 {
++    crate::utils::get_elapsed_ticks(player.system_start_time) as f64
++}
++
++/// The QuickTime member shown by stage sprite `sprite_id`, with its
++/// duration refreshed from the link map.
++fn sprite_quicktime(
++    player: &mut crate::player::DirPlayer,
++    sprite_id: i16,
++) -> Option<(crate::player::cast_lib::CastMemberRef, Option<u32>, bool)> {
++    let member_ref = player.movie.score.get_sprite(sprite_id)?.member.clone()?;
++    let member = player.movie.cast_manager.find_mut_member_by_ref(&member_ref)?;
++    let qt = member.member_type.as_quicktime_mut()?;
++    let duration = qt.refresh_duration();
++    Some((member_ref, duration, qt.looping))
++}
++
++/// True when stage sprite `sprite_id` shows a QuickTime member.
++pub fn sprite_is_video(player: &mut crate::player::DirPlayer, sprite_id: i16) -> bool {
++    sprite_quicktime(player, sprite_id).is_some()
++}
++
++/// The time model of a video sprite, created (or reset, when the sprite's
++/// member changed) on demand, with its duration and loop flag kept in sync
++/// with the member. Returns the model and the current clock.
++pub fn sprite_clock(
++    player: &mut crate::player::DirPlayer,
++    sprite_id: i16,
++) -> Option<(&mut VideoClock, f64)> {
++    let (member_ref, duration, looping) = sprite_quicktime(player, sprite_id)?;
++    let clock = now_ticks(player);
++    let entry = player
++        .video_sprite_clocks
++        .entry(sprite_id)
++        .or_insert_with(|| (member_ref.clone(), VideoClock::new(clock, DEFAULT_RATE, duration, looping)));
++    if entry.0 != member_ref {
++        *entry = (member_ref, VideoClock::new(clock, DEFAULT_RATE, duration, looping));
++    }
++    entry.1.set_duration(clock, duration);
++    entry.1.set_loop(clock, looping);
++    Some((&mut entry.1, clock))
++}
++
++/// `sprite.movieRate` / `sprite.movieTime` getters. None when the sprite
++/// does not show a QuickTime member.
++pub fn get_movie_rate(player: &mut crate::player::DirPlayer, sprite_id: i16) -> Option<f64> {
++    sprite_clock(player, sprite_id).map(|(c, _)| c.rate)
++}
++
++pub fn get_movie_time(player: &mut crate::player::DirPlayer, sprite_id: i16) -> Option<f64> {
++    sprite_clock(player, sprite_id).map(|(c, clock)| c.time_at(clock))
++}
++
++/// Setters; return false when the sprite does not show a QuickTime member.
++pub fn set_movie_rate(player: &mut crate::player::DirPlayer, sprite_id: i16, rate: f64) -> bool {
++    match sprite_clock(player, sprite_id) {
++        Some((c, clock)) => {
++            c.set_rate(clock, rate);
++            true
++        }
++        None => false,
++    }
++}
++
++pub fn set_movie_time(player: &mut crate::player::DirPlayer, sprite_id: i16, time: f64) -> bool {
++    match sprite_clock(player, sprite_id) {
++        Some((c, clock)) => {
++            c.set_time(clock, time);
++            true
++        }
++        None => false,
++    }
++}
++
++/// JSON list of the stage sprites currently showing a QuickTime member,
++/// for the page's decoder loop.
++pub fn video_sprites_json(player: &mut crate::player::DirPlayer) -> String {
++    let sprite_ids: Vec<i16> = player
++        .movie
++        .score
++        .channels
++        .iter()
++        .filter(|ch| ch.sprite.visible && ch.sprite.member.is_some())
++        .map(|ch| ch.number as i16)
++        .collect();
++    let mut out = Vec::new();
++    for id in sprite_ids {
++        let (path, width, height) = {
++            let Some(member_ref) = player.movie.score.get_sprite(id).and_then(|s| s.member.clone())
++            else { continue };
++            let Some(qt) = player
++                .movie
++                .cast_manager
++                .find_member_by_ref(&member_ref)
++                .and_then(|m| m.member_type.as_quicktime())
++            else { continue };
++            (qt.recorded_path.clone(), qt.width, qt.height)
++        };
++        let link = lookup_link(&path);
++        let Some((c, clock)) = sprite_clock(player, id) else { continue };
++        out.push(serde_json::json!({
++            "sprite": id,
++            "url": link.as_ref().map(|l| l.url.clone()),
++            "path": path,
++            "time_ticks": c.time_at(clock),
++            "rate": c.rate,
++            "width": width,
++            "height": height,
++        }));
++    }
++    serde_json::Value::Array(out).to_string()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rate_zero_keeps_time() {
++        let mut c = VideoClock::new(100.0, 1.0, Some(600), false);
++        c.set_time(100.0, 30.0);
++        c.set_rate(100.0, 0.0);
++        assert_eq!(c.time_at(100.0), 30.0);
++        assert_eq!(c.time_at(500.0), 30.0);
++    }
++
++    #[test]
++    fn rate_one_follows_clock() {
++        let c = VideoClock::new(100.0, 1.0, Some(600), false);
++        assert_eq!(c.time_at(100.0), 0.0);
++        assert_eq!(c.time_at(160.0), 60.0);
++        assert_eq!(c.time_at(400.0), 300.0);
++    }
++
++    #[test]
++    fn rate_minus_one_goes_back_and_stops_at_zero() {
++        let mut c = VideoClock::new(0.0, 0.0, Some(600), false);
++        c.set_time(0.0, 120.0);
++        c.set_rate(10.0, -1.0);
++        assert_eq!(c.time_at(10.0), 120.0);
++        assert_eq!(c.time_at(70.0), 60.0);
++        assert_eq!(c.time_at(130.0), 0.0);
++        assert_eq!(c.time_at(1000.0), 0.0);
++    }
++
++    #[test]
++    fn set_time_mid_play_rebases() {
++        let mut c = VideoClock::new(0.0, 1.0, Some(600), false);
++        assert_eq!(c.time_at(50.0), 50.0);
++        c.set_time(50.0, 200.0);
++        assert_eq!(c.time_at(50.0), 200.0);
++        assert_eq!(c.time_at(80.0), 230.0);
++        // Changing the rate later keeps the current position.
++        c.set_rate(80.0, 0.0);
++        assert_eq!(c.time_at(200.0), 230.0);
++    }
++
++    #[test]
++    fn clamps_at_the_end() {
++        let mut c = VideoClock::new(0.0, 1.0, Some(600), false);
++        assert_eq!(c.time_at(599.0), 599.0);
++        assert_eq!(c.time_at(600.0), 600.0);
++        assert_eq!(c.time_at(10_000.0), 600.0);
++        c.set_time(0.0, 9999.0);
++        assert_eq!(c.time_at(0.0), 600.0);
++        c.set_time(0.0, -5.0);
++        assert_eq!(c.time_at(0.0), 0.0);
++    }
++
++    #[test]
++    fn loop_wraps_both_ways() {
++        let mut c = VideoClock::new(0.0, 1.0, Some(600), true);
++        assert_eq!(c.time_at(650.0), 50.0);
++        assert_eq!(c.time_at(1250.0), 50.0);
++        c.set_time(1250.0, 20.0);
++        c.set_rate(1250.0, -1.0);
++        assert_eq!(c.time_at(1280.0), 590.0);
++    }
++
++    #[test]
++    fn unknown_duration_does_not_pin_to_zero() {
++        let mut c = VideoClock::new(0.0, 1.0, None, false);
++        assert_eq!(c.time_at(300.0), 300.0);
++        // The duration arrives later; the playhead stays and is now bounded.
++        c.set_duration(300.0, Some(4413));
++        assert_eq!(c.time_at(300.0), 300.0);
++        assert_eq!(c.time_at(10_000.0), 4413.0);
++        // Going backwards still stops at 0 without a duration.
++        let mut d = VideoClock::new(0.0, -1.0, None, false);
++        d.set_time(0.0, 10.0);
++        assert_eq!(d.time_at(100.0), 0.0);
++    }
++
++    const LINKS: &str = r#"{
++        "start": "Menu.dir",
++        "movies": ["Menu.dir"],
++        "links": {
++            "data/videos/00_prologue.mov": { "url": "DATA/VIDEOS/00_Prologue.mp4", "kind": "video", "duration_ticks": 4413, "width": 384, "height": 288 },
++            "data/sons/00_prologue.aif": { "url": "DATA/SONS/00_Prologue.wav", "kind": "sound" },
++            "00_prologue.mov": { "url": "OTHER.mp4", "kind": "video" }
++        }
++    }"#;
++
++    #[test]
++    fn parses_links_json() {
++        let m = parse_link_map(LINKS).unwrap();
++        assert_eq!(m.len(), 3);
++        let v = &m["data/videos/00_prologue.mov"];
++        assert_eq!(v.url, "DATA/VIDEOS/00_Prologue.mp4");
++        assert_eq!(v.duration_ticks, Some(4413));
++        assert_eq!((v.width, v.height), (Some(384), Some(288)));
++        assert_eq!(m["data/sons/00_prologue.aif"].duration_ticks, None);
++        assert!(parse_link_map("not json").is_err());
++        assert!(parse_link_map("[1,2]").is_err());
++    }
++
++    #[test]
++    fn longest_tail_wins() {
++        let m = parse_link_map(LINKS).unwrap();
++        // Mac path as recorded in Papillon.dir (the bullet may be mis-decoded).
++        let p = "MLC_500:Le Papillon:Le Papillon interactif:\u{2022} Petit Papillon:DATA:VIDEOS:00_Prologue.mov";
++        assert_eq!(lookup_in(&m, p).unwrap().url, "DATA/VIDEOS/00_Prologue.mp4");
++        // Windows path with an ISO 9660 version suffix.
++        let w = "D:\\Papillon\\DATA\\VIDEOS\\00_PROLOGUE.MOV;1";
++        assert_eq!(lookup_in(&m, w).unwrap().url, "DATA/VIDEOS/00_Prologue.mp4");
++        // Only the file name matches: the shorter key is used.
++        assert_eq!(lookup_in(&m, "X:Y:00_prologue.mov").unwrap().url, "OTHER.mp4");
++        assert!(lookup_in(&m, "X:Y:missing.mov").is_none());
++        assert!(lookup_in(&m, "").is_none());
++    }
++
++    #[test]
++    fn builds_recorded_path() {
++        assert_eq!(recorded_path("A:B:VIDEOS", "x.mov"), "A:B:VIDEOS:x.mov");
++        assert_eq!(recorded_path("A:B:VIDEOS:", "x.mov"), "A:B:VIDEOS:x.mov");
++        assert_eq!(recorded_path("C:\\v", "x.mov"), "C:\\v\\x.mov");
++        assert_eq!(recorded_path("", "x.mov"), "x.mov");
++        assert_eq!(recorded_path("A:B", "A:B:x.mov"), "A:B:x.mov");
++        assert_eq!(recorded_path("A:B:x.mov", "x.mov"), "A:B:x.mov");
++        assert_eq!(recorded_path("A:B", ""), "A:B");
++    }
++
++    /// CASt specific data of a Papillon.dir "videos" member.
++    fn papillon_specific_data() -> Vec<u8> {
++        let hex = "0000000e717569636b54696d654d65646961\
++                   00000036110011040001821800000000000000010000000000000001\
++                   000000000000000000000000000000000000000000000000018001200010";
++        let hex: String = hex.chars().filter(|c| c.is_ascii_hexdigit()).collect();
++        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
++    }
++
++    #[test]
++    fn detects_quicktime_xtra_and_size() {
++        use crate::player::cast_member::{QuickTimeMember, TransitionInfo};
++        let raw = papillon_specific_data();
++        assert_eq!(raw.len(), 4 + 14 + 4 + 0x36);
++        assert!(QuickTimeMember::is_quicktime_xtra(&raw));
++        assert_eq!(QuickTimeMember::parse_size(&raw), Some((384, 288)));
++        // Not mistaken for a built-in transition (checked first by the loader).
++        assert!(TransitionInfo::from_member_bytes(&raw).is_none());
++        // Other Xtras and truncated data are rejected.
++        let mut other = raw.clone();
++        other[4..18].copy_from_slice(b"flashMediaXtra");
++        assert!(!QuickTimeMember::is_quicktime_xtra(&other));
++        assert!(!QuickTimeMember::is_quicktime_xtra(&raw[..10]));
++        assert_eq!(QuickTimeMember::parse_size(&raw[..40]), None);
++        assert!(!QuickTimeMember::is_quicktime_xtra(&[0xff, 0xff, 0xff, 0xff, 0]));
++    }
++
++    #[test]
++    fn hostile_lengths_return_none_without_panicking() {
++        use crate::player::cast_member::QuickTimeMember;
++        let raw = papillon_specific_data();
++        let inner = 4 + 14; // offset of the data-block length
++        for bad in [u32::MAX, u32::MAX - 3, 0x37, 0x80000000, 5, 0] {
++            let mut r = raw.clone();
++            r[inner..inner + 4].copy_from_slice(&bad.to_be_bytes());
++            assert_eq!(QuickTimeMember::parse_size(&r), None, "block length {bad:#x}");
++            assert!(QuickTimeMember::is_quicktime_xtra(&r));
++        }
++        // Hostile name lengths (u32::MAX would overflow 4 + n on wasm32).
++        for bad in [u32::MAX, u32::MAX - 3, 15, 65] {
++            let mut r = raw.clone();
++            r[0..4].copy_from_slice(&bad.to_be_bytes());
++            assert!(!QuickTimeMember::is_quicktime_xtra(&r), "name length {bad:#x}");
++            assert_eq!(QuickTimeMember::parse_size(&r), None);
++        }
++        // Truncated anywhere: never panics.
++        for cut in 0..raw.len() {
++            let _ = QuickTimeMember::parse_size(&raw[..cut]);
++            let _ = QuickTimeMember::is_quicktime_xtra(&raw[..cut]);
++        }
++    }
++
++    #[test]
++    fn global_map_round_trip() {
++        assert!(set_link_map_json("{").is_err());
++        assert_eq!(set_link_map_json(LINKS).unwrap(), 3);
++        assert_eq!(
++            lookup_link("a:DATA:VIDEOS:00_Prologue.mov").map(|e| e.url),
++            Some("DATA/VIDEOS/00_Prologue.mp4".to_string())
++        );
++    }
++}
+diff --git a/vm-rust/src/rendering.rs b/vm-rust/src/rendering.rs
+index 0a7e9d6..0bb7018 100644
+--- a/vm-rust/src/rendering.rs
++++ b/vm-rust/src/rendering.rs
+@@ -1652,6 +1652,53 @@ fn render_filmloop_from_channel_data(
+                     );
+                 }
+             }
++            CastMemberType::QuickTime(_) => {
++                // Filmloop child QuickTime: the page-decoded per-sprite
++                // frame, drawn like the Flash branch below.
++                let flash_bitmap_ref = player
++                    .video_frame_buffers
++                    .get(&(channel_num as i16))
++                    .copied();
++
++                if let Some(&bitmap_ref) = flash_bitmap_ref.as_ref().filter(|&&r| r != 0) {
++                    let src_bitmap = player.bitmap_manager.get_bitmap(bitmap_ref);
++                    if let Some(src_bitmap) = src_bitmap {
++                        let src_rect = IntRect::from(0, 0, src_bitmap.width as i32, src_bitmap.height as i32);
++                        let dst_rect = sprite_rect.clone();
++
++                        let ink = parent_ink;
++                        let blend = if data.blend == 255 { 100 } else {
++                            ((255.0 - data.blend as f32) * 100.0 / 255.0) as i32
++                        };
++
++                        let params = CopyPixelsParams {
++                            blend,
++                            ink,
++                            color: parent_color.clone(),
++                            bg_color: parent_bg_color.clone(),
++                            mask_image: None,
++                            is_text_rendering: false,
++                            rotation: 0.0,
++                            skew: 0.0,
++                            sprite: None,
++                            mask_offset: (0, 0),
++                            original_dst_rect: Some(dst_rect.clone()),
++                            bg_color_explicit: false,
++                            fore_color_explicit: false,
++                            ink9_mask_bitmap: None, ink9_mask_offset: (0, 0),
++                            floor_rule: false,
++                        };
++
++                        bitmap.copy_pixels_with_params(
++                            &palettes,
++                            src_bitmap,
++                            dst_rect,
++                            src_rect,
++                            &params,
++                        );
++                    }
++                }
++            }
+             CastMemberType::Flash(_) => {
+                 // Filmloop child Flash: per-sprite, same model as the
+                 // outer Flash branch.
+@@ -3136,6 +3183,69 @@ pub fn render_score_to_bitmap_with_offset(
+                     &params,
+                 );
+             }
++            CastMemberType::QuickTime(_) => {
++                // QuickTime: draw the frame the page decoded for this sprite
++                // (update_video_frame), exactly like the Flash branch below.
++                let flash_bitmap_ref = player
++                    .video_frame_buffers
++                    .get(&(channel_num as i16))
++                    .copied();
++
++                if let Some(&bitmap_ref) = flash_bitmap_ref.as_ref().filter(|&&r| r != 0) {
++                    let sprite = get_score_sprite(&player.movie, score_source, channel_num).unwrap();
++                    let rect = get_concrete_sprite_rect(player, sprite);
++                    let sprite_rect = IntRect::from(
++                        rect.left - offset.0,
++                        rect.top - offset.1,
++                        rect.right - offset.0,
++                        rect.bottom - offset.1,
++                    );
++
++                    let src_bitmap = player.bitmap_manager.get_bitmap(bitmap_ref);
++                    if let Some(src_bitmap) = src_bitmap {
++                        let src_rect = IntRect::from(0, 0, src_bitmap.width as i32, src_bitmap.height as i32);
++                        // Apply flipH/flipV by inverting the dst_rect (left↔right,
++                        // top↔bottom) so copy_pixels mirrors the content — the same
++                        // way the bitmap path does it. get_concrete_sprite_rect
++                        // already mirrored the reg point to place the box on the
++                        // correct side; without this inversion the Flash content
++                        // filled the box un-mirrored (bogey_nights' end-game grab
++                        // hands are flipV — they grabbed downward instead of up).
++                        let dst_rect = IntRect::from(
++                            if sprite.flip_h { sprite_rect.right } else { sprite_rect.left },
++                            if sprite.flip_v { sprite_rect.bottom } else { sprite_rect.top },
++                            if sprite.flip_h { sprite_rect.left } else { sprite_rect.right },
++                            if sprite.flip_v { sprite_rect.top } else { sprite_rect.bottom },
++                        );
++
++                        let params = CopyPixelsParams {
++                            blend: sprite.effective_blend(),
++                            ink: sprite.ink as u32,
++                            color: sprite.color.clone(),
++                            bg_color: sprite.bg_color.clone(),
++                            mask_image: None,
++                            is_text_rendering: false,
++                            rotation: sprite.rotation,
++                            skew: sprite.skew,
++                            sprite: Some(sprite),
++                            mask_offset: (0, 0),
++                            original_dst_rect: Some(sprite_rect.clone()),
++                            bg_color_explicit: false,
++                            fore_color_explicit: false,
++                            ink9_mask_bitmap: None, ink9_mask_offset: (0, 0),
++                            floor_rule: false,
++                        };
++
++                        bitmap.copy_pixels_with_params(
++                            &palettes,
++                            src_bitmap,
++                            dst_rect,
++                            src_rect,
++                            &params,
++                        );
++                    }
++                }
++            }
+             CastMemberType::Flash(flash_member) => {
+                 // Render Flash content from the per-sprite frame buffer.
+                 // Each Flash sprite has its own Ruffle player so multiple
+diff --git a/vm-rust/src/rendering_gpu/webgl2/mod.rs b/vm-rust/src/rendering_gpu/webgl2/mod.rs
+index dffbb65..55a2f73 100644
+--- a/vm-rust/src/rendering_gpu/webgl2/mod.rs
++++ b/vm-rust/src/rendering_gpu/webgl2/mod.rs
+@@ -3249,6 +3249,17 @@ impl WebGL2Renderer {
+                         _ => return, // Instance not ready yet; first frame hasn't arrived.
+                     }
+                 }
++                CastMemberType::QuickTime(_) => {
++                    // QuickTime: the page-decoded frame for this sprite
++                    // (update_video_frame). Opaque RGBA, so it takes the same
++                    // no-color-key path as a Ruffle capture.
++                    match player.video_frame_buffers.get(&channel_num).copied() {
++                        Some(bitmap_ref) if bitmap_ref != 0 => {
++                            TextureSource::Bitmap { image_ref: bitmap_ref, is_flash: true }
++                        }
++                        _ => return, // No frame decoded yet.
++                    }
++                }
+                 CastMemberType::Movie(_) => {
+                     // Linked Movie (`#movie`): the sub-player's stage was rendered
+                     // into the host's bitmap_manager by `render_nested_player_stages`,

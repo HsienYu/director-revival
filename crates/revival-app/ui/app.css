@@ -44,3 +44,5 @@ select { font: inherit; color: var(--ink); background: var(--panel); border: 1px
 .note { color: var(--muted); font-size: 12.5px; margin: 8px 0 0; }
 [hidden] { display: none !important; }
 .btn.armed { border-color: #c0392b; color: #c0392b; }
+.choose-row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+.controls-line { color: var(--muted, #888); font-size: 12px; margin-top: 2px; }

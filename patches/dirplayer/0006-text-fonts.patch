@@ -1,0 +1,414 @@
+diff --git a/vm-rust/src/director/chunks/pfr1/rasterizer.rs b/vm-rust/src/director/chunks/pfr1/rasterizer.rs
+index 2b620da..9d6ab3e 100644
+--- a/vm-rust/src/director/chunks/pfr1/rasterizer.rs
++++ b/vm-rust/src/director/chunks/pfr1/rasterizer.rs
+@@ -478,6 +478,32 @@ pub fn rasterize_pfr1_font(
+     rasterize_pfr1_font_with_options(parsed_font, target_height, design_size, false)
+ }
+ 
++/// Whether outline glyph coverage is thresholded to binary (pixel-font
++/// path) rather than kept anti-aliased.
++///
++/// Fonts whose geometry is a pixel design (`geometric_pixel_font`) are always
++/// thresholded. Fonts that only carry bitmap strikes (e.g. an embedded Mac
++/// "Geneva *" with a 12 ppm strike and an outline traced from it) are
++/// thresholded only at or above the strike size: there each design pixel
++/// covers at least one device pixel. Below the strike size a design pixel is
++/// narrower than a device pixel, so a centre/50% threshold drops whole
++/// one-design-pixel strokes (Geneva at 8 px lost most of its stems and read
++/// as broken dashes); keep the anti-aliased coverage there instead.
++pub fn binary_outline_coverage(
++    geometric_pixel_font: bool,
++    has_bitmap_strikes: bool,
++    strike_ppm: u16,
++    target_height: usize,
++) -> bool {
++    if geometric_pixel_font {
++        return true;
++    }
++    if !has_bitmap_strikes {
++        return false;
++    }
++    strike_ppm == 0 || target_height + 1 >= strike_ppm as usize
++}
++
+ /// Variant of `rasterize_pfr1_font` that exposes additional knobs.
+ ///
+ /// `thin_stem_boost = true` applies a `sqrt(α/255)` gamma curve to AA pixel
+@@ -856,8 +882,12 @@ pub fn rasterize_pfr1_font_with_options(
+         // cast-load (native-size) rasterization, so it gated inconsistently.
+         // Smooth fonts (Arial / Verdana / fugue_arial, incl. thin italic
+         // stems) are curve-heavy → `is_pixel_font=false` → keep AA coverage.
+-        let is_pixel_font = parsed_font.is_pixel_font
+-            || (phys.has_bitmap_section && !parsed_font.bitmap_glyphs.is_empty());
++        let is_pixel_font = binary_outline_coverage(
++            parsed_font.is_pixel_font,
++            phys.has_bitmap_section && !parsed_font.bitmap_glyphs.is_empty(),
++            phys.bmap_yppm,
++            target_height,
++        );
+         let alpha_mask = if is_pixel_font {
+             // Canvas2D with even-odd fill → binary threshold (pixel-font path)
+             let canvas_result = {
+@@ -1219,3 +1249,35 @@ pub fn rasterize_pfr1_font_with_options(
+         num_chars,
+     }
+ }
++
++#[cfg(test)]
++mod coverage_mode_tests {
++    use super::binary_outline_coverage;
++
++    #[test]
++    fn geometric_pixel_fonts_are_always_binary() {
++        assert!(binary_outline_coverage(true, false, 0, 8));
++        assert!(binary_outline_coverage(true, true, 36, 36));
++        assert!(binary_outline_coverage(true, true, 36, 8));
++    }
++
++    #[test]
++    fn strike_fonts_below_their_strike_size_keep_anti_aliasing() {
++        // Embedded Mac "Geneva *": 12 ppm strike, member at 8 pt.
++        assert!(!binary_outline_coverage(false, true, 12, 8));
++        assert!(!binary_outline_coverage(false, true, 12, 10));
++    }
++
++    #[test]
++    fn strike_fonts_at_or_above_their_strike_size_are_binary() {
++        assert!(binary_outline_coverage(false, true, 12, 11));
++        assert!(binary_outline_coverage(false, true, 12, 12));
++        assert!(binary_outline_coverage(false, true, 12, 24));
++    }
++
++    #[test]
++    fn smooth_fonts_without_strikes_keep_anti_aliasing() {
++        assert!(!binary_outline_coverage(false, false, 0, 8));
++        assert!(!binary_outline_coverage(false, false, 0, 40));
++    }
++}
+diff --git a/vm-rust/src/director/chunks/text.rs b/vm-rust/src/director/chunks/text.rs
+index cd299ae..f3360e7 100644
+--- a/vm-rust/src/director/chunks/text.rs
++++ b/vm-rust/src/director/chunks/text.rs
+@@ -26,6 +26,9 @@ pub struct StxtFormattingRun {
+ 
+ impl TextChunk {
+     pub fn read(reader: &mut BinaryReader) -> Result<TextChunk, String> {
++        // The reader arrives in the file's byte order: big-endian (RIFX)
++        // means the movie was saved on the Mac and its text is Mac Roman.
++        let mac_roman = reader.endian == binary_reader::Endian::Big;
+         reader.set_endian(binary_reader::Endian::Big);
+ 
+         let offset = reader.read_u32().unwrap() as usize;
+@@ -40,7 +43,10 @@ impl TextChunk {
+             offset,
+             text_length,
+             data_length,
+-            text: reader.read_string(text_length).unwrap(),
++            text: crate::io::encoding::decode_member_text(
++                reader.read_bytes(text_length).unwrap(),
++                mac_roman,
++            ),
+             data: reader.read_bytes(data_length).unwrap().to_vec(),
+         })
+     }
+@@ -92,3 +98,33 @@ impl TextChunk {
+         runs
+     }
+ }
++
++#[cfg(test)]
++mod charset_tests {
++    use super::TextChunk;
++    use binary_reader::{BinaryReader, Endian};
++
++    fn stxt(text: &[u8]) -> Vec<u8> {
++        let mut v = vec![0, 0, 0, 12];
++        v.extend_from_slice(&(text.len() as u32).to_be_bytes());
++        v.extend_from_slice(&[0, 0, 0, 0]);
++        v.extend_from_slice(text);
++        v
++    }
++
++    #[test]
++    fn field_text_of_a_mac_movie_is_mac_roman() {
++        let bytes = stxt(b"Espa\x96ol");
++        let mut r = BinaryReader::from_vec(&bytes);
++        r.set_endian(Endian::Big);
++        assert_eq!(TextChunk::read(&mut r).unwrap().text, "Espa\u{f1}ol");
++    }
++
++    #[test]
++    fn field_text_of_a_windows_movie_is_win1252() {
++        let bytes = stxt(b"Espa\xF1ol");
++        let mut r = BinaryReader::from_vec(&bytes);
++        r.set_endian(Endian::Little);
++        assert_eq!(TextChunk::read(&mut r).unwrap().text, "Espa\u{f1}ol");
++    }
++}
+diff --git a/vm-rust/src/director/chunks/xmedia.rs b/vm-rust/src/director/chunks/xmedia.rs
+index a962e54..afcd1ce 100644
+--- a/vm-rust/src/director/chunks/xmedia.rs
++++ b/vm-rust/src/director/chunks/xmedia.rs
+@@ -10,6 +10,9 @@ pub use super::xmedia_styled_text::XmedStyledText;
+ 
+ pub struct XMediaChunk {
+     pub raw_data: Vec<u8>,
++    /// The containing file is big-endian (`RIFX`), i.e. saved on the Mac:
++    /// its single-byte styled text is Mac Roman rather than Windows-1252.
++    pub mac_roman_text: bool,
+ }
+ 
+ pub struct PfrFont {
+@@ -32,7 +35,7 @@ impl XMediaChunk {
+ 
+         debug!("XMED raw_data ({} bytes)", raw_data.len());
+ 
+-        Ok(XMediaChunk { raw_data })
++        Ok(XMediaChunk { raw_data, mac_roman_text: original_endian == Endian::Big })
+     }
+ 
+     pub fn is_pfr_font(&self) -> bool {
+@@ -79,7 +82,7 @@ impl XMediaChunk {
+ 
+         debug!("Parsing XMED styled text format...");
+ 
+-        match super::xmedia_styled_text::parse_xmed(&self.raw_data) {
++        match super::xmedia_styled_text::parse_xmed_with_charset(&self.raw_data, self.mac_roman_text) {
+             Ok(styled_text) => {
+                 debug!("  Text: {} chars", styled_text.text.len());
+                 debug!("  Spans: {}", styled_text.styled_spans.len());
+@@ -136,3 +139,20 @@ impl XMediaChunk {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod charset_tests {
++    use super::XMediaChunk;
++    use binary_reader::{BinaryReader, Endian};
++
++    #[test]
++    fn container_endianness_selects_the_text_charset() {
++        let bytes = b"FFFF0000".to_vec();
++        let mut big = BinaryReader::from_vec(&bytes);
++        big.set_endian(Endian::Big);
++        assert!(XMediaChunk::from_reader(&mut big).unwrap().mac_roman_text);
++        let mut little = BinaryReader::from_vec(&bytes);
++        little.set_endian(Endian::Little);
++        assert!(!XMediaChunk::from_reader(&mut little).unwrap().mac_roman_text);
++    }
++}
+diff --git a/vm-rust/src/director/chunks/xmedia_styled_text.rs b/vm-rust/src/director/chunks/xmedia_styled_text.rs
+index c317853..c55e1cb 100644
+--- a/vm-rust/src/director/chunks/xmedia_styled_text.rs
++++ b/vm-rust/src/director/chunks/xmedia_styled_text.rs
+@@ -283,8 +283,17 @@ impl Default for XmedStyle {
+     }
+ }
+ 
+-/// Main parser for XMED styled text format
++/// Main parser for XMED styled text format. Single-byte text is decoded as
++/// Windows-1252; use [`parse_xmed_with_charset`] when the movie's authoring
++/// platform is known.
+ pub fn parse_xmed(data: &[u8]) -> Result<XmedStyledText, String> {
++    parse_xmed_with_charset(data, false)
++}
++
++/// Parse XMED styled text. `mac_roman` selects the single-byte charset of
++/// non-UTF-8 text: true for a movie saved on the Mac (see
++/// `crate::io::encoding::decode_member_text`).
++pub fn parse_xmed_with_charset(data: &[u8], mac_roman: bool) -> Result<XmedStyledText, String> {
+     // Verify magic header "FFFF00000006" (12 ASCII bytes)
+     if data.len() < 12 {
+         return Err("Data too short for XMED header".to_string());
+@@ -381,7 +390,7 @@ pub fn parse_xmed(data: &[u8]) -> Result<XmedStyledText, String> {
+         let chunk = data[offset..offset + byte_count].to_vec();
+         // Section 0x0002 can have multiple chunks; parse each and accumulate text
+         if key == 0x0002 {
+-            if let Ok(parsed) = parse_section_3(&chunk) {
++            if let Ok(parsed) = parse_section_3(&chunk, mac_roman) {
+                 section2_texts.push(parsed.text);
+             }
+         }
+@@ -420,7 +429,7 @@ pub fn parse_xmed(data: &[u8]) -> Result<XmedStyledText, String> {
+         Section3Data { text: section2_texts.concat() }
+     } else if let Some(section3) = sections.get(&0x0003) {
+         debug!("Found text in Section 3");
+-        parse_section_3(section3)?
++        parse_section_3(section3, mac_roman)?
+     } else {
+         // Empty text is valid: Director text members authored with explicit
+         // width/height/font but no initial content (the script populates
+@@ -872,7 +881,7 @@ fn parse_hyperlinks(data: &[u8], doc_version: i32) -> Vec<(i32, i32)> {
+ 
+ /// Parse Section 3 - Text Content
+ /// Format: 00 [length], [text] 03
+-fn parse_section_3(data: &[u8]) -> Result<Section3Data, String> {
++fn parse_section_3(data: &[u8], mac_roman: bool) -> Result<Section3Data, String> {
+     if data.len() < 4 {
+         return Err("Section 3 data too short".to_string());
+     }
+@@ -914,7 +923,8 @@ fn parse_section_3(data: &[u8]) -> Result<Section3Data, String> {
+     // byte constraints, so older movies keep decoding correctly.
+     let raw = &data[text_start..text_end];
+     let body_end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+-    let text = crate::io::encoding::decode_text_auto(&raw[..body_end]);
++    // Mac-authored movies (big-endian RIFX) carry Mac Roman, not Win-1252.
++    let text = crate::io::encoding::decode_member_text(&raw[..body_end], mac_roman);
+ 
+     debug!("    Section 3: {} chars", text.len());
+ 
+@@ -2186,3 +2196,20 @@ fn xmed_style_to_html_style(xmed_style: &XmedStyle) -> HtmlStyle {
+ fn map_xmed_font_size(raw_size: i32) -> i32 {
+     raw_size.max(0)
+ }
++
++#[cfg(test)]
++mod charset_tests {
++    use super::parse_section_3;
++
++    #[test]
++    fn section_text_uses_mac_roman_for_mac_movies() {
++        let data = b"0008,Fran\x8Dais\x03";
++        assert_eq!(parse_section_3(data, true).unwrap().text, "Fran\u{e7}ais");
++    }
++
++    #[test]
++    fn section_text_uses_win1252_for_windows_movies() {
++        let data = b"0008,Fran\xE7ais\x03";
++        assert_eq!(parse_section_3(data, false).unwrap().text, "Fran\u{e7}ais");
++    }
++}
+diff --git a/vm-rust/src/io/encoding.rs b/vm-rust/src/io/encoding.rs
+index 2a861aa..3075112 100644
+--- a/vm-rust/src/io/encoding.rs
++++ b/vm-rust/src/io/encoding.rs
+@@ -196,3 +196,51 @@ pub fn decode_text_auto_macroman(bytes: &[u8]) -> String {
+         Err(_) => decode_macroman(bytes),
+     }
+ }
++
++/// Decode the text of a field (STXT) or text (XMED) member.
++///
++/// Strict UTF-8 first (D11+ Unicode authoring). Otherwise the bytes are in
++/// the authoring platform's single-byte charset: Mac Roman for a movie saved
++/// on the Mac (big-endian `RIFX` container), Windows-1252 for one saved on
++/// Windows (little-endian `XFIR`). Decoding a Mac movie's text as Win-1252
++/// turned "Français" (`Fran 8D ais`) into "Fran?ais" and "Español"
++/// (`Espa 96 ol`) into "Espa–ol".
++pub fn decode_member_text(bytes: &[u8], mac_roman: bool) -> String {
++    if mac_roman {
++        decode_text_auto_macroman(bytes)
++    } else {
++        decode_text_auto(bytes)
++    }
++}
++
++#[cfg(test)]
++mod member_text_tests {
++    use super::decode_member_text;
++
++    #[test]
++    fn mac_movie_text_decodes_as_mac_roman() {
++        assert_eq!(decode_member_text(b"Fran\x8Dais", true), "Fran\u{e7}ais");
++        assert_eq!(decode_member_text(b"Espa\x96ol", true), "Espa\u{f1}ol");
++        assert_eq!(decode_member_text(b"\xA9 1999", true), "\u{a9} 1999");
++    }
++
++    #[test]
++    fn windows_movie_text_stays_win1252() {
++        assert_eq!(decode_member_text(b"Fran\xE7ais", false), "Fran\u{e7}ais");
++        assert_eq!(decode_member_text(b"Espa\xF1ol", false), "Espa\u{f1}ol");
++        // 0x96 is an en dash in Windows-1252.
++        assert_eq!(decode_member_text(b"a\x96b", false), "a\u{2013}b");
++    }
++
++    #[test]
++    fn utf8_text_is_kept_on_both_platforms() {
++        let utf8 = "Tradu\u{e7}\u{e3}o \u{a9}".as_bytes();
++        assert_eq!(decode_member_text(utf8, true), "Tradu\u{e7}\u{e3}o \u{a9}");
++        assert_eq!(decode_member_text(utf8, false), "Tradu\u{e7}\u{e3}o \u{a9}");
++    }
++
++    #[test]
++    fn ascii_is_unchanged() {
++        assert_eq!(decode_member_text(b"Deutsch\rEnglish", true), "Deutsch\rEnglish");
++    }
++}
+diff --git a/vm-rust/src/player/font/mod.rs b/vm-rust/src/player/font/mod.rs
+index 081e092..7fd7876 100644
+--- a/vm-rust/src/player/font/mod.rs
++++ b/vm-rust/src/player/font/mod.rs
+@@ -48,6 +48,23 @@ pub fn set_glyph_preference(pref: GlyphPreference) {
+     debug!("[GlyphPreference] Set to {:?}", pref);
+ }
+ 
++/// Whether text must be drawn from a glyph atlas (never Canvas2D fillText)
++/// under the given preference. `embedded_font` is true when the member's font
++/// resolved to an embedded/rasterized PFR font (an atlas with per-char
++/// widths), false when it fell through to the built-in System bitmap.
++///
++/// `Bitmap` forces the atlas for every font. `Outline` only changes how
++/// embedded PFR fonts are rasterized (outlines instead of strikes); it must
++/// not push a non-embedded font such as "Courier" onto the tiny built-in
++/// System bitmap, which has no descenders at 12 pt.
++pub fn force_atlas_text(pref: GlyphPreference, embedded_font: bool) -> bool {
++    match pref {
++        GlyphPreference::Bitmap => true,
++        GlyphPreference::Outline => embedded_font,
++        GlyphPreference::Auto | GlyphPreference::Native => false,
++    }
++}
++
+ pub type FontRef = u32;
+ 
+ pub struct FontManager {
+@@ -2261,3 +2278,32 @@ pub fn get_text_index_at_pos(text: &str, params: &DrawTextParams, x: i32, y: i32
+     let total = text.chars().count();
+     if total == 0 { 0 } else { total - 1 }
+ }
++
++#[cfg(test)]
++mod glyph_preference_tests {
++    use super::{force_atlas_text, GlyphPreference};
++
++    #[test]
++    fn outline_preference_keeps_non_embedded_fonts_native() {
++        assert!(!force_atlas_text(GlyphPreference::Outline, false));
++    }
++
++    #[test]
++    fn outline_preference_keeps_embedded_fonts_on_the_atlas() {
++        assert!(force_atlas_text(GlyphPreference::Outline, true));
++    }
++
++    #[test]
++    fn bitmap_preference_forces_the_atlas_for_every_font() {
++        assert!(force_atlas_text(GlyphPreference::Bitmap, false));
++        assert!(force_atlas_text(GlyphPreference::Bitmap, true));
++    }
++
++    #[test]
++    fn auto_and_native_never_force_the_atlas() {
++        for embedded in [false, true] {
++            assert!(!force_atlas_text(GlyphPreference::Auto, embedded));
++            assert!(!force_atlas_text(GlyphPreference::Native, embedded));
++        }
++    }
++}
+diff --git a/vm-rust/src/rendering_gpu/webgl2/mod.rs b/vm-rust/src/rendering_gpu/webgl2/mod.rs
+index 55a2f73..31f6746 100644
+--- a/vm-rust/src/rendering_gpu/webgl2/mod.rs
++++ b/vm-rust/src/rendering_gpu/webgl2/mod.rs
+@@ -6235,7 +6235,9 @@ impl WebGL2Renderer {
+         // Check the REQUESTED font name, not the loaded font. When "Arial" is requested but
+         // falls back to System bitmap, we should still use Canvas2D native with "Arial".
+         let is_system_font_requested = font_name == "System" || font_name.is_empty();
+-        let force_bitmap = glyph_pref == GlyphPreference::Bitmap || glyph_pref == GlyphPreference::Outline;
++        // Outline only concerns embedded PFR fonts; a non-embedded font
++        // (e.g. "Courier") stays on Canvas2D fillText as in Auto.
++        let force_bitmap = crate::player::font::force_atlas_text(glyph_pref, is_pfr_font);
+         // Force native rendering when tab stops are present — bitmap path doesn't handle tabs
+         let force_native = glyph_pref == GlyphPreference::Native || !tab_stops.is_empty();
+         let mut synthetic_spans: Option<Vec<StyledSpan>> = None;

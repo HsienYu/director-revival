@@ -1,0 +1,1051 @@
+diff --git a/vm-rust/src/director/chunks/sound.rs b/vm-rust/src/director/chunks/sound.rs
+index e94ec29..3ea92f8 100644
+--- a/vm-rust/src/director/chunks/sound.rs
++++ b/vm-rust/src/director/chunks/sound.rs
+@@ -752,3 +752,296 @@ impl SoundChunk {
+         }
+     }
+ }
++
++/// Linked (external-file) sounds: a member whose media lives in a separate
++/// WAV or AIFF file next to the movie. The page hands the file's bytes to
++/// the VM (`set_linked_sound`); this turns them into the same PCM payload an
++/// embedded member carries, so the existing decode path plays them.
++impl SoundChunk {
++    /// True when the chunk carries sample bytes (without copying them).
++    pub fn has_data(&self) -> bool {
++        !self.data.is_empty()
++    }
++
++    /// Parse a whole sound file: RIFF/WAVE PCM (8 or 16 bit) or AIFF/AIFC
++    /// (uncompressed: `NONE`, `twos`, `sowt`). The chunk keeps only the PCM
++    /// block and records its byte order.
++    pub fn from_sound_file(bytes: &[u8]) -> Result<SoundChunk, String> {
++        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
++            Self::from_wav_file(bytes)
++        } else if bytes.len() >= 12
++            && &bytes[0..4] == b"FORM"
++            && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
++        {
++            Self::from_aiff_file(bytes)
++        } else {
++            Err("not a WAV or AIFF file".to_string())
++        }
++    }
++
++    fn pcm_chunk(
++        mut data: Vec<u8>,
++        channels: u16,
++        sample_rate: u32,
++        bits: u16,
++        big_endian: bool,
++    ) -> Result<SoundChunk, String> {
++        if channels == 0 || channels > 8 {
++            return Err(format!("unsupported channel count {}", channels));
++        }
++        if bits != 8 && bits != 16 {
++            return Err(format!("unsupported sample size {} bits", bits));
++        }
++        // Web Audio's createBuffer accepts 3000..=768000 Hz.
++        if !(3000..=768_000).contains(&sample_rate) {
++            return Err(format!("unsupported sample rate {}", sample_rate));
++        }
++        let frame = channels as usize * (bits as usize / 8);
++        data.truncate(data.len() - data.len() % frame);
++        if data.is_empty() {
++            return Err("no sample data".to_string());
++        }
++        let sample_count = u32::try_from(data.len() / frame)
++            .map_err(|_| "too many samples".to_string())?;
++        Ok(SoundChunk {
++            channels,
++            sample_rate,
++            bits_per_sample: bits,
++            sample_count,
++            codec: "raw_pcm".to_string(),
++            data,
++            version: 0,
++            big_endian_data: big_endian,
++        })
++    }
++
++    fn from_wav_file(bytes: &[u8]) -> Result<SoundChunk, String> {
++        let u16le = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
++        let u32le = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
++        let mut fmt: Option<(u16, u16, u32, u16)> = None;
++        let mut pos = 12usize;
++        while pos + 8 <= bytes.len() {
++            let id = &bytes[pos..pos + 4];
++            let size = u32le(pos + 4) as usize;
++            let body = pos + 8;
++            // A data chunk may claim more than the file holds (streamed or
++            // truncated files): take what is there.
++            let end = body.saturating_add(size).min(bytes.len());
++            match id {
++                b"fmt " => {
++                    if end - body < 16 {
++                        return Err("WAV fmt chunk too small".to_string());
++                    }
++                    fmt = Some((u16le(body), u16le(body + 2), u32le(body + 4), u16le(body + 14)));
++                }
++                b"data" => {
++                    let (format, channels, rate, bits) =
++                        fmt.ok_or_else(|| "WAV data before fmt".to_string())?;
++                    // 1 = PCM, 0xFFFE = WAVE_FORMAT_EXTENSIBLE (PCM at these sizes)
++                    if format != 1 && format != 0xFFFE {
++                        return Err(format!("unsupported WAV format {}", format));
++                    }
++                    // WAV 8-bit is unsigned, 16-bit little-endian: both are
++                    // what the playback path expects with big_endian = false.
++                    return Self::pcm_chunk(bytes[body..end].to_vec(), channels, rate, bits, false);
++                }
++                _ => {}
++            }
++            pos = body.saturating_add(size).saturating_add(size & 1);
++        }
++        Err("WAV has no data chunk".to_string())
++    }
++
++    /// IEEE 754 80-bit extended float (AIFF COMM sample rate) to f64.
++    fn extended_to_f64(b: &[u8]) -> f64 {
++        let exponent = (((b[0] & 0x7F) as i32) << 8) | b[1] as i32;
++        let mut mantissa = 0u64;
++        for &x in &b[2..10] {
++            mantissa = (mantissa << 8) | x as u64;
++        }
++        if exponent == 0 && mantissa == 0 {
++            return 0.0;
++        }
++        let v = mantissa as f64 * 2f64.powi(exponent - 16383 - 63);
++        if b[0] & 0x80 != 0 { -v } else { v }
++    }
++
++    fn from_aiff_file(bytes: &[u8]) -> Result<SoundChunk, String> {
++        let u16be = |i: usize| u16::from_be_bytes([bytes[i], bytes[i + 1]]);
++        let u32be = |i: usize| u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
++        let is_aifc = &bytes[8..12] == b"AIFC";
++        let mut comm: Option<(u16, u16, f64, [u8; 4])> = None;
++        let mut ssnd: Option<(usize, usize)> = None;
++        let mut pos = 12usize;
++        while pos + 8 <= bytes.len() {
++            let id = &bytes[pos..pos + 4];
++            let size = u32be(pos + 4) as usize;
++            let body = pos + 8;
++            let end = body.saturating_add(size).min(bytes.len());
++            match id {
++                b"COMM" => {
++                    if end - body < 18 {
++                        return Err("AIFF COMM chunk too small".to_string());
++                    }
++                    let compression = if is_aifc && end - body >= 22 {
++                        [bytes[body + 18], bytes[body + 19], bytes[body + 20], bytes[body + 21]]
++                    } else {
++                        *b"NONE"
++                    };
++                    comm = Some((
++                        u16be(body),
++                        u16be(body + 6),
++                        Self::extended_to_f64(&bytes[body + 8..body + 18]),
++                        compression,
++                    ));
++                }
++                b"SSND" => {
++                    if end - body < 8 {
++                        return Err("AIFF SSND chunk too small".to_string());
++                    }
++                    let start = (body + 8).saturating_add(u32be(body) as usize);
++                    ssnd = Some((start.min(end), end));
++                }
++                _ => {}
++            }
++            pos = body.saturating_add(size).saturating_add(size & 1);
++        }
++        let (channels, bits, rate, compression) =
++            comm.ok_or_else(|| "AIFF has no COMM chunk".to_string())?;
++        let (start, end) = ssnd.ok_or_else(|| "AIFF has no SSND chunk".to_string())?;
++        let little = match &compression {
++            b"NONE" | b"twos" => false,
++            b"sowt" => true,
++            other => {
++                return Err(format!(
++                    "unsupported AIFF compression {:?}",
++                    String::from_utf8_lossy(other)
++                ))
++            }
++        };
++        if !(rate.is_finite() && rate >= 1.0 && rate <= 768_000.0) {
++            return Err(format!("unsupported sample rate {}", rate));
++        }
++        let mut data = bytes[start..end].to_vec();
++        if bits == 8 {
++            // AIFF 8-bit samples are signed; the playback path reads 8-bit
++            // as unsigned (WAV convention).
++            for b in data.iter_mut() {
++                *b ^= 0x80;
++            }
++        }
++        Self::pcm_chunk(data, channels, rate.round() as u32, bits, !little)
++    }
++}
++
++#[cfg(test)]
++mod linked_file_tests {
++    use super::SoundChunk;
++
++    pub fn wav(channels: u16, rate: u32, bits: u16, extra_chunk: bool, samples: &[u8]) -> Vec<u8> {
++        let mut w = Vec::new();
++        w.extend_from_slice(b"RIFF");
++        w.extend_from_slice(&0u32.to_le_bytes());
++        w.extend_from_slice(b"WAVE");
++        w.extend_from_slice(b"fmt ");
++        w.extend_from_slice(&16u32.to_le_bytes());
++        w.extend_from_slice(&1u16.to_le_bytes());
++        w.extend_from_slice(&channels.to_le_bytes());
++        w.extend_from_slice(&rate.to_le_bytes());
++        let block = channels * bits / 8;
++        w.extend_from_slice(&(rate * block as u32).to_le_bytes());
++        w.extend_from_slice(&block.to_le_bytes());
++        w.extend_from_slice(&bits.to_le_bytes());
++        if extra_chunk {
++            // odd-sized LIST chunk, followed by its pad byte
++            w.extend_from_slice(b"LIST");
++            w.extend_from_slice(&3u32.to_le_bytes());
++            w.extend_from_slice(b"abc\0");
++        }
++        w.extend_from_slice(b"data");
++        w.extend_from_slice(&(samples.len() as u32).to_le_bytes());
++        w.extend_from_slice(samples);
++        let riff = (w.len() - 8) as u32;
++        w[4..8].copy_from_slice(&riff.to_le_bytes());
++        w
++    }
++
++    fn aiff(compression: Option<&[u8; 4]>, bits: u16, samples: &[u8]) -> Vec<u8> {
++        let mut comm = Vec::new();
++        comm.extend_from_slice(&1u16.to_be_bytes());
++        comm.extend_from_slice(&((samples.len() / (bits as usize / 8)) as u32).to_be_bytes());
++        comm.extend_from_slice(&bits.to_be_bytes());
++        // 22050 Hz as an 80-bit extended float
++        comm.extend_from_slice(&[0x40, 0x0D, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
++        if let Some(c) = compression {
++            comm.extend_from_slice(c);
++            comm.push(0); // empty pstring + pad
++            comm.push(0);
++        }
++        let mut f = Vec::new();
++        f.extend_from_slice(b"FORM");
++        f.extend_from_slice(&0u32.to_be_bytes());
++        f.extend_from_slice(if compression.is_some() { b"AIFC" } else { b"AIFF" });
++        f.extend_from_slice(b"COMM");
++        f.extend_from_slice(&(comm.len() as u32).to_be_bytes());
++        f.extend_from_slice(&comm);
++        f.extend_from_slice(b"SSND");
++        f.extend_from_slice(&((samples.len() + 8) as u32).to_be_bytes());
++        f.extend_from_slice(&0u32.to_be_bytes());
++        f.extend_from_slice(&0u32.to_be_bytes());
++        f.extend_from_slice(samples);
++        let size = (f.len() - 8) as u32;
++        f[4..8].copy_from_slice(&size.to_be_bytes());
++        f
++    }
++
++    #[test]
++    fn wav_pcm16_with_list_chunk() {
++        let c = SoundChunk::from_sound_file(&wav(1, 22050, 16, true, &[1, 0, 2, 0, 3, 0])).unwrap();
++        assert_eq!((c.channels(), c.sample_rate(), c.bits_per_sample(), c.sample_count()), (1, 22050, 16, 3));
++        assert!(!c.big_endian_data());
++        assert_eq!(c.data(), vec![1, 0, 2, 0, 3, 0]);
++        assert_eq!(c.codec(), "raw_pcm");
++    }
++
++    #[test]
++    fn wav_partial_frame_and_overlong_data_are_trimmed() {
++        let mut w = wav(2, 44100, 16, false, &[1, 2, 3, 4, 5, 6]);
++        // data claims far more than the file holds
++        let n = w.len();
++        w[n - 10..n - 6].copy_from_slice(&1_000_000u32.to_le_bytes());
++        let c = SoundChunk::from_sound_file(&w).unwrap();
++        assert_eq!(c.sample_count(), 1);
++        assert_eq!(c.data(), vec![1, 2, 3, 4]);
++    }
++
++    #[test]
++    fn aiff_big_endian_sowt_and_8bit() {
++        let c = SoundChunk::from_sound_file(&aiff(None, 16, &[0, 1, 0, 2])).unwrap();
++        assert_eq!((c.sample_rate(), c.sample_count()), (22050, 2));
++        assert!(c.big_endian_data());
++        let c = SoundChunk::from_sound_file(&aiff(Some(b"sowt"), 16, &[1, 0])).unwrap();
++        assert!(!c.big_endian_data());
++        let c = SoundChunk::from_sound_file(&aiff(None, 8, &[0x00, 0x7F, 0x80])).unwrap();
++        assert_eq!(c.data(), vec![0x80, 0xFF, 0x00]);
++        assert!(SoundChunk::from_sound_file(&aiff(Some(b"ima4"), 16, &[0, 0])).is_err());
++    }
++
++    #[test]
++    fn rejects_garbage_and_hostile_headers() {
++        assert!(SoundChunk::from_sound_file(b"").is_err());
++        assert!(SoundChunk::from_sound_file(b"ID3\x04 not a wav at all").is_err());
++        // fmt with 0 channels, absurd rate, 24-bit
++        assert!(SoundChunk::from_sound_file(&wav(0, 22050, 16, false, &[0, 0])).is_err());
++        assert!(SoundChunk::from_sound_file(&wav(1, 10, 16, false, &[0, 0])).is_err());
++        assert!(SoundChunk::from_sound_file(&wav(1, 22050, 24, false, &[0, 0, 0])).is_err());
++        // no data chunk; truncated in the middle of a chunk header
++        let w = wav(1, 22050, 16, false, &[]);
++        assert!(SoundChunk::from_sound_file(&w[..w.len() - 8]).is_err());
++        assert!(SoundChunk::from_sound_file(&w[..20]).is_err());
++        // a chunk size near u32::MAX must not overflow
++        let mut w = wav(1, 22050, 16, false, &[0, 0]);
++        w[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
++        assert!(SoundChunk::from_sound_file(&w).is_err());
++    }
++}
+diff --git a/vm-rust/src/lib.rs b/vm-rust/src/lib.rs
+index 15e5da2..b0b426c 100644
+--- a/vm-rust/src/lib.rs
++++ b/vm-rust/src/lib.rs
+@@ -1569,6 +1569,24 @@ pub fn set_link_map(json: &str) -> i32 {
+     }
+ }
+ 
++/// Give the VM a linked sound file's bytes (a WAV or AIFF exported next to
++/// the movie), stored under its link-map key as in links.json (e.g.
++/// "data/sons/00_prologue.aif"). Safe at any time, before or after a movie
++/// starts: linked sound members pick the bytes up when the cast loads or
++/// when they are next played or queried, and a channel already waiting for
++/// the file starts it. Returns false (and keeps the cache as it was) when
++/// the bytes are not a supported WAV/AIFF or are over 64 MB.
++#[wasm_bindgen]
++pub fn set_linked_sound(key: &str, bytes: &[u8]) -> bool {
++    match player::linked_sound::set_linked_sound(key, bytes) {
++        Ok(()) => true,
++        Err(e) => {
++            warn!("set_linked_sound '{}': {}", key, e);
++            false
++        }
++    }
++}
++
+ /// JSON list of the sprites currently showing a QuickTime member:
+ /// `[{ "sprite", "url", "path", "time_ticks", "rate", "width", "height" }]`.
+ /// `url` is null when the link map has no entry for the member's path.
+diff --git a/vm-rust/src/player/cast_lib.rs b/vm-rust/src/player/cast_lib.rs
+index 5e6848d..682e13b 100644
+--- a/vm-rust/src/player/cast_lib.rs
++++ b/vm-rust/src/player/cast_lib.rs
+@@ -558,6 +558,7 @@ impl CastLib {
+                     sound: SoundChunk::default(),
+                     cue_point_times: Vec::new(),
+                     cue_point_names: Vec::new(),
++                    linked_path: None,
+                 }),
+             )),
+             "script" => Ok(CastMember::new(
+diff --git a/vm-rust/src/player/cast_member.rs b/vm-rust/src/player/cast_member.rs
+index 7cc0eda..3b50aff 100644
+--- a/vm-rust/src/player/cast_member.rs
++++ b/vm-rust/src/player/cast_member.rs
+@@ -1095,6 +1095,47 @@ pub struct SoundMember {
+     /// Names parallel to `cue_point_times`. Empty string when the
+     /// authoring tool didn't assign one.
+     pub cue_point_names: Vec<String>,
++    /// Recorded path of a linked sound: set when the member has no sound
++    /// data in the movie but its member info names an external file. The
++    /// file's bytes come from the page (`player::linked_sound`).
++    pub linked_path: Option<String>,
++}
++
++impl SoundMember {
++    /// Sound info for a chunk, as the cast loader computes it.
++    pub fn info_for(sound: &SoundChunk, loop_enabled: bool) -> SoundInfo {
++        SoundInfo {
++            sample_rate: sound.sample_rate(),
++            sample_size: sound.bits_per_sample(),
++            channels: sound.channels(),
++            sample_count: sound.sample_count(),
++            duration: if sound.sample_rate() > 0 {
++                (sound.sample_count() as f32 / sound.sample_rate() as f32 * 1000.0).round() as u32
++            } else {
++                0
++            },
++            loop_enabled,
++        }
++    }
++
++    /// Fill a linked member from the linked-sound cache. Returns true when
++    /// the member gained sound data; a member that already has data, or has
++    /// no recorded path, is left alone.
++    pub fn fill_from_linked(&mut self) -> bool {
++        if self.sound.has_data() {
++            return false;
++        }
++        let chunk = match self.linked_path.as_deref() {
++            Some(path) => match crate::player::linked_sound::cached_for_path(path) {
++                Some(c) => c,
++                None => return false,
++            },
++            None => return false,
++        };
++        self.info = Self::info_for(&chunk, self.info.loop_enabled);
++        self.sound = (*chunk).clone();
++        true
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -6478,25 +6519,14 @@ impl CastMember {
+                     found_sound
+                 );
+ 
++                let loop_enabled = chunk
++                    .member_info
++                    .as_ref()
++                    .map_or(false, |info| (info.header.flags & 0x10) == 0);
++
+                 // Construct SoundMember
+                 if let Some(sound_chunk) = sound_chunk_opt {
+-                    let info = SoundInfo {
+-                        sample_rate: sound_chunk.sample_rate(),
+-                        sample_size: sound_chunk.bits_per_sample(),
+-                        channels: sound_chunk.channels(),
+-                        sample_count: sound_chunk.sample_count(),
+-                        duration: if sound_chunk.sample_rate() > 0 {
+-                            (sound_chunk.sample_count() as f32 / sound_chunk.sample_rate() as f32
+-                                * 1000.0)
+-                                .round() as u32
+-                        } else {
+-                            0
+-                        },
+-                        loop_enabled: chunk
+-                            .member_info
+-                            .as_ref()
+-                            .map_or(false, |info| (info.header.flags & 0x10) == 0),
+-                    };
++                    let info = SoundMember::info_for(&sound_chunk, loop_enabled);
+ 
+                     debug!(
+                         "SoundMember created â†’ name: {}, version: {}, sample_rate: {}, sample_size: {}, channels: {}, sample_count: {}, duration: {:.3}ms",
+@@ -6514,15 +6544,34 @@ impl CastMember {
+                         sound: sound_chunk,
+                         cue_point_times,
+                         cue_point_names,
++                        linked_path: None,
+                     })
+                 } else {
+-                    warn!("No sound chunk found for member {}", number);
+-                    CastMemberType::Sound(SoundMember {
+-                        info: SoundInfo::default(),
++                    // A linked sound: the media is an external file named by
++                    // the member info. Its bytes may already be cached.
++                    let linked_path = chunk
++                        .member_info
++                        .as_ref()
++                        .map(|i| crate::player::video::recorded_path(&i.directory, &i.file_name))
++                        .filter(|p| !p.is_empty());
++                    let mut member = SoundMember {
++                        info: SoundInfo { loop_enabled, ..SoundInfo::default() },
+                         sound: SoundChunk::default(),
+                         cue_point_times,
+                         cue_point_names,
+-                    })
++                        linked_path,
++                    };
++                    match member.linked_path.clone() {
++                        Some(path) => {
++                            if member.fill_from_linked() {
++                                debug!("Sound member {}: linked file '{}' loaded from cache", number, path);
++                            } else {
++                                debug!("Sound member {}: linked file '{}' (not loaded yet)", number, path);
++                            }
++                        }
++                        None => warn!("No sound chunk found for member {}", number),
++                    }
++                    CastMemberType::Sound(member)
+                 }
+             }
+             MemberType::Button => {
+diff --git a/vm-rust/src/player/handlers/datum_handlers/cast_member/sound.rs b/vm-rust/src/player/handlers/datum_handlers/cast_member/sound.rs
+index e61b5a1..b9a27eb 100644
+--- a/vm-rust/src/player/handlers/datum_handlers/cast_member/sound.rs
++++ b/vm-rust/src/player/handlers/datum_handlers/cast_member/sound.rs
+@@ -13,6 +13,9 @@ impl SoundMemberHandlers {
+         cast_member_ref: &CastMemberRef,
+         prop: Symbol,
+     ) -> Result<Datum, ScriptError> {
++        // A linked member reports its file's duration, rate, etc. once the
++        // file has arrived.
++        crate::player::linked_sound::fill_player(player);
+         let member = player
+             .movie
+             .cast_manager
+diff --git a/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs b/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
+index 9ae62c7..5c4a383 100644
+--- a/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
++++ b/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
+@@ -144,6 +144,9 @@ impl SoundChannelDatumHandlers {
+         handler_name: Symbol,
+         args: &Vec<DatumRef>,
+     ) -> Result<DatumRef, ScriptError> {
++        // Linked sound members whose file arrived since the last call get
++        // their data before anything reads them.
++        crate::player::linked_sound::fill_player(player);
+         match handler_name.into_builtin() {
+             Some(BuiltInSymbol::Play) => {
+                 if args.is_empty() {
+@@ -1091,7 +1094,7 @@ impl SoundManager {
+         // costs a refcell counter touch per call.
+         let any_active = self.channels.iter().any(|c| {
+             let ch = c.borrow();
+-            ch.is_fading || ch.status == SoundStatus::Playing
++            ch.is_fading || ch.status == SoundStatus::Playing || ch.pending_linked.is_some()
+         });
+         if !any_active {
+             return Ok(());
+@@ -1099,6 +1102,9 @@ impl SoundManager {
+         for channel in &self.channels {
+             channel.borrow_mut().update(delta_time, player)?;
+         }
++        for channel in &self.channels {
++            SoundChannel::poll_pending_linked(channel, delta_time);
++        }
+         Ok(())
+     }
+ 
+@@ -1172,8 +1178,29 @@ pub struct SoundChannel {
+     /// fall before `start_time`, so a `[#startTime: N]` seek doesn't
+     /// re-fire cues already behind the playhead).
+     pub next_cue_index: usize,
++
++    /// A linked sound this channel was asked to play before its file's
++    /// bytes arrived from the page. The channel stays `Loading` (busy, as
++    /// Director is while it reads a linked file) and starts the sound once
++    /// the bytes are there.
++    pub pending_linked: Option<PendingLinked>,
+ }
+ 
++#[derive(Clone)]
++pub struct PendingLinked {
++    pub member_ref: DatumRef,
++    pub path: String,
++    /// Seconds waited so far (frame-tempo time, like fades).
++    pub waited: f64,
++    /// A start task has been spawned for it.
++    pub starting: bool,
++}
++
++/// How long a channel waits for a linked file the link map names.
++const LINKED_WAIT_SECS: f64 = 15.0;
++/// How long it waits when no link map is installed at all.
++const LINKED_WAIT_NO_MAP_SECS: f64 = 2.0;
++
+ impl SoundChannel {
+     fn audio_context(&self) -> &AudioContext {
+         self.audio_context.as_ref().expect("AudioContext not available (non-wasm target?)")
+@@ -1447,9 +1474,64 @@ impl SoundChannel {
+             decode_generation: Rc::new(RefCell::new(0)),
+             playback_start_context_time: 0.0,
+             next_cue_index: 0,
++            pending_linked: None,
+         }
+     }
+ 
++    /// Called every frame tick: start a pending linked sound once its bytes
++    /// are cached, or give up (channel idle) when they will not come.
++    fn poll_pending_linked(self_rc: &Rc<RefCell<Self>>, delta_time: f64) {
++        use crate::player::linked_sound::{link_state, LinkState};
++        let start = {
++            let mut ch = self_rc.borrow_mut();
++            let (path, waited, member_ref) = match ch.pending_linked.as_mut() {
++                Some(p) if !p.starting => {
++                    p.waited += delta_time;
++                    (p.path.clone(), p.waited, p.member_ref.clone())
++                }
++                _ => return,
++            };
++            if ch.status != SoundStatus::Loading {
++                // stopped, replaced, or forced idle by soundBusy meanwhile
++                ch.pending_linked = None;
++                return;
++            }
++            match link_state(&path) {
++                LinkState::Ready => {
++                    if let Some(p) = ch.pending_linked.as_mut() {
++                        p.starting = true;
++                    }
++                    member_ref
++                }
++                LinkState::Fetching if waited < LINKED_WAIT_SECS => return,
++                LinkState::NoMap if waited < LINKED_WAIT_NO_MAP_SECS => return,
++                state => {
++                    warn!(
++                        "sound channel {}: linked file '{}' not available ({:?} after {:.1}s); not playing it",
++                        ch.channel_num + 1, path, state, waited
++                    );
++                    ch.pending_linked = None;
++                    ch.status = SoundStatus::Idle;
++                    return;
++                }
++            }
++        };
++        let rc = self_rc.clone();
++        crate::player::spawn_player_local(async move {
++            let go = {
++                let mut ch = rc.borrow_mut();
++                let same = matches!(&ch.pending_linked, Some(p) if p.starting && p.member_ref == start);
++                if same {
++                    ch.pending_linked = None;
++                }
++                same
++            };
++            if go {
++                SoundChannel::start_sound(rc, start);
++            }
++        });
++    }
++
+     fn get_proplist_prop(player: &DirPlayer, prop_list: &Datum, key_name: Symbol) -> Option<Datum> {
+         if let Datum::PropList(props, _) = prop_list {
+             for (key_ref, value_ref) in props {
+@@ -1876,6 +1958,8 @@ impl SoundChannel {
+                 return;
+             }
+         };
++        crate::player::linked_sound::fill_player(player);
++        self_rc.borrow_mut().pending_linked = None;
+ 
+         // Retrieve datum
+         let datum = player.get_datum(&member_ref);
+@@ -1884,7 +1968,42 @@ impl SoundChannel {
+             _ => String::new(),
+         };
+ 
+-        if let Some(sound_member) = Self::resolve_sound_member(player, &datum) {
++        if let Some(mut sound_member) = Self::resolve_sound_member(player, &datum) {
++            // A linked member without data: use the cached file if it is
++            // there, otherwise wait for it (busy, like Director loading a
++            // linked file) unless no file is coming.
++            if !sound_member.sound.has_data() {
++                if let Some(path) = sound_member.linked_path.clone() {
++                    use crate::player::linked_sound::{link_state, LinkState};
++                    if !sound_member.fill_from_linked() {
++                        match link_state(&path) {
++                            LinkState::Fetching | LinkState::NoMap => {
++                                debug!(
++                                    "sound channel {}: waiting for linked file '{}'",
++                                    channel_num + 1, path
++                                );
++                                let mut this = self_rc.borrow_mut();
++                                this.status = SoundStatus::Loading;
++                                // soundBusy() gives up on a channel that has
++                                // been Loading for 5 s counted from this time;
++                                // count from now, not from the last sound.
++                                this.playback_start_context_time = this.context_time();
++                                this.pending_linked = Some(PendingLinked {
++                                    member_ref,
++                                    path,
++                                    waited: 0.0,
++                                    starting: false,
++                                });
++                                return;
++                            }
++                            state => warn!(
++                                "sound channel {}: linked file '{}' for \"{}\" is not available ({:?})",
++                                channel_num + 1, path, member_name, state
++                            ),
++                        }
++                    }
++                }
++            }
+             // Update expected sample rate
+             {
+                 let mut this = self_rc.borrow_mut();
+@@ -2699,6 +2818,7 @@ impl SoundChannel {
+ 
+     pub fn stop(&mut self) {
+         self.status = SoundStatus::Idle;
++        self.pending_linked = None;
+         self.elapsed_time = 0.0;
+         self.loops_remaining = 0;
+         self.is_fading = false;
+@@ -3830,6 +3950,7 @@ impl SoundChannel {
+         // Set status to Idle FIRST, before stopping the source
+         // This prevents the onended callback from calling start_next_segment
+         self.status = SoundStatus::Idle;
++        self.pending_linked = None;
+ 
+         // Bump the generation BEFORE we trigger source.stop_with_when —
+         // the resulting `ended` event will fire async, and by then a
+diff --git a/vm-rust/src/player/linked_sound.rs b/vm-rust/src/player/linked_sound.rs
+new file mode 100644
+index 0000000..8eba840
+--- /dev/null
++++ b/vm-rust/src/player/linked_sound.rs
+@@ -0,0 +1,276 @@
++//! Linked (external-file) sound members. A member whose sound lives in a
++//! separate file has no sound data in the movie, only a recorded path in its
++//! member info. The page fetches the exported file (found through the link
++//! map, `player::video`) and hands its bytes to `set_linked_sound`; they are
++//! parsed once into the PCM payload an embedded member carries and kept in a
++//! global cache keyed like links.json, so members built before or after the
++//! bytes arrive (and after `go to movie`) can use them.
++
++use std::cell::{Cell, RefCell};
++use std::collections::HashMap;
++use std::rc::Rc;
++
++use log::debug;
++
++use crate::director::chunks::sound::SoundChunk;
++use crate::player::cast_member::CastMemberType;
++
++/// Largest sound file accepted from the page.
++pub const MAX_LINKED_SOUND_BYTES: usize = 64 * 1024 * 1024;
++
++thread_local! {
++    // Global rather than on DirPlayer, like the link map: the page may send
++    // the bytes before the player exists, and they must survive `go to movie`.
++    static CACHE: RefCell<HashMap<String, Rc<SoundChunk>>> = RefCell::new(HashMap::new());
++    // Bumped whenever the cache or the link map changes, so players re-walk
++    // their unfilled linked members only when something new can match.
++    static GENERATION: Cell<u64> = Cell::new(0);
++}
++
++pub fn bump_generation() {
++    GENERATION.with(|g| g.set(g.get() + 1));
++}
++
++pub fn generation() -> u64 {
++    GENERATION.with(|g| g.get())
++}
++
++/// Store a linked sound file's bytes under its link-map key (as in
++/// links.json; compared case-insensitively). The bytes must be a WAV or AIFF
++/// file of at most `MAX_LINKED_SOUND_BYTES`; anything else is refused and
++/// the cache is left as it was.
++pub fn set_linked_sound(key: &str, bytes: &[u8]) -> Result<(), String> {
++    let key = key.trim().to_lowercase();
++    if key.is_empty() {
++        return Err("empty key".to_string());
++    }
++    if bytes.len() > MAX_LINKED_SOUND_BYTES {
++        return Err(format!(
++            "{} bytes is over the {} byte limit",
++            bytes.len(),
++            MAX_LINKED_SOUND_BYTES
++        ));
++    }
++    let chunk = SoundChunk::from_sound_file(bytes)?;
++    debug!(
++        "linked sound '{}': {} Hz, {} ch, {} bit, {} frames",
++        key,
++        chunk.sample_rate(),
++        chunk.channels(),
++        chunk.bits_per_sample(),
++        chunk.sample_count()
++    );
++    CACHE.with(|c| c.borrow_mut().insert(key, Rc::new(chunk)));
++    bump_generation();
++    Ok(())
++}
++
++/// The cached sound stored under a link-map key.
++pub fn cached_for_key(key: &str) -> Option<Rc<SoundChunk>> {
++    let key = key.trim().to_lowercase();
++    CACHE.with(|c| c.borrow().get(&key).cloned())
++}
++
++/// The cached sound for a member's recorded path: link map (longest tail)
++/// -> key -> cache.
++pub fn cached_for_path(recorded: &str) -> Option<Rc<SoundChunk>> {
++    let (key, _) = crate::player::video::lookup_link_key(recorded)?;
++    cached_for_key(&key)
++}
++
++/// Where a linked member's sound stands.
++#[derive(Debug, PartialEq)]
++pub enum LinkState {
++    /// The bytes are cached.
++    Ready,
++    /// The link map names the file but its bytes have not arrived yet.
++    Fetching,
++    /// No link map is installed yet: the file may still be named by one.
++    NoMap,
++    /// The link map has no entry for the path: the file will not come.
++    Missing,
++}
++
++pub fn link_state(recorded: &str) -> LinkState {
++    match crate::player::video::lookup_link_key(recorded) {
++        Some((key, _)) => {
++            if cached_for_key(&key).is_some() {
++                LinkState::Ready
++            } else {
++                LinkState::Fetching
++            }
++        }
++        None if crate::player::video::has_link_map() => LinkState::Missing,
++        None => LinkState::NoMap,
++    }
++}
++
++/// Fill every unfilled linked sound member of `player` whose bytes are
++/// cached. Cheap when nothing changed since the last call.
++pub fn fill_player(player: &mut crate::player::DirPlayer) -> usize {
++    let g = generation();
++    if player.linked_sound_generation == g {
++        return 0;
++    }
++    player.linked_sound_generation = g;
++    let mut filled = 0;
++    for cast in player.movie.cast_manager.casts.iter_mut() {
++        for (number, member) in cast.members.iter_mut() {
++            if let CastMemberType::Sound(sound) = &mut member.member_type {
++                if sound.fill_from_linked() {
++                    debug!(
++                        "linked sound member {} ('{}') filled: {} frames at {} Hz",
++                        number,
++                        member.name,
++                        sound.info.sample_count,
++                        sound.info.sample_rate
++                    );
++                    filled += 1;
++                }
++            }
++        }
++    }
++    filled
++}
++
++#[cfg(test)]
++pub(crate) fn clear_for_tests() {
++    CACHE.with(|c| c.borrow_mut().clear());
++    bump_generation();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::director::enums::SoundInfo;
++    use crate::player::cast_member::SoundMember;
++    use crate::player::video::set_link_map_json;
++
++    const LINKS: &str = r#"{ "links": {
++        "data/sons/00_prologue.aif": { "url": "DATA/SONS/00_Prologue.wav", "kind": "sound" },
++        "data/bruits/cri.aif": { "url": "DATA/BRUITS/cri.wav", "kind": "sound" }
++    } }"#;
++
++    /// A minimal 16-bit mono PCM WAV with `frames` frames.
++    fn wav(frames: usize) -> Vec<u8> {
++        let data_len = (frames * 2) as u32;
++        let mut w = Vec::new();
++        w.extend_from_slice(b"RIFF");
++        w.extend_from_slice(&(36 + data_len).to_le_bytes());
++        w.extend_from_slice(b"WAVEfmt ");
++        w.extend_from_slice(&16u32.to_le_bytes());
++        w.extend_from_slice(&1u16.to_le_bytes());
++        w.extend_from_slice(&1u16.to_le_bytes());
++        w.extend_from_slice(&22050u32.to_le_bytes());
++        w.extend_from_slice(&44100u32.to_le_bytes());
++        w.extend_from_slice(&2u16.to_le_bytes());
++        w.extend_from_slice(&16u16.to_le_bytes());
++        w.extend_from_slice(b"data");
++        w.extend_from_slice(&data_len.to_le_bytes());
++        w.extend(std::iter::repeat(0x11u8).take(frames * 2));
++        w
++    }
++
++    fn linked_member(path: &str, looping: bool) -> SoundMember {
++        SoundMember {
++            info: SoundInfo { loop_enabled: looping, ..SoundInfo::default() },
++            sound: SoundChunk::default(),
++            cue_point_times: Vec::new(),
++            cue_point_names: Vec::new(),
++            linked_path: Some(path.to_string()),
++        }
++    }
++
++    // The cache and link map are thread-local and the test harness runs
++    // each test on its own thread, so tests do not see each other's state.
++
++    #[test]
++    fn cache_set_get_is_case_insensitive() {
++        clear_for_tests();
++        let g = generation();
++        set_linked_sound("DATA/SONS/00_Prologue.aif", &wav(10)).unwrap();
++        assert!(generation() > g);
++        let c = cached_for_key("data/sons/00_prologue.aif").unwrap();
++        assert_eq!((c.sample_rate(), c.sample_count()), (22050, 10));
++        assert!(cached_for_key("data/sons/other.aif").is_none());
++    }
++
++    #[test]
++    fn refuses_oversize_garbage_and_empty_key() {
++        clear_for_tests();
++        let big = vec![0u8; MAX_LINKED_SOUND_BYTES + 1];
++        assert!(set_linked_sound("data/sons/big.aif", &big).is_err());
++        assert!(set_linked_sound("data/sons/junk.aif", b"<html>not found</html>").is_err());
++        assert!(set_linked_sound("  ", &wav(4)).is_err());
++        assert!(cached_for_key("data/sons/big.aif").is_none());
++        assert!(cached_for_key("data/sons/junk.aif").is_none());
++        // a refused file does not replace a good one under the same key
++        set_linked_sound("data/bruits/cri.aif", &wav(4)).unwrap();
++        assert!(set_linked_sound("data/bruits/cri.aif", b"garbage").is_err());
++        assert_eq!(cached_for_key("data/bruits/cri.aif").unwrap().sample_count(), 4);
++    }
++
++    #[test]
++    fn recorded_mac_path_with_version_and_case_finds_the_bytes() {
++        clear_for_tests();
++        set_link_map_json(LINKS).unwrap();
++        set_linked_sound("data/sons/00_prologue.aif", &wav(8)).unwrap();
++        let c = cached_for_path("MLC_500:Papillon:DATA:SONS:00_Prologue.AIF;1").unwrap();
++        assert_eq!(c.sample_count(), 8);
++        assert_eq!(link_state("X:DATA:SONS:00_PROLOGUE.aif"), LinkState::Ready);
++        assert_eq!(link_state("X:DATA:BRUITS:cri.aif"), LinkState::Fetching);
++        assert_eq!(link_state("X:DATA:BRUITS:absent.aif"), LinkState::Missing);
++        // a lookalike that only shares the file name with a different folder
++        // still resolves by its longest matching tail, never to another key
++        assert!(cached_for_path("X:DATA:BRUITS:00_Prologue.aif").is_none());
++    }
++
++    #[test]
++    fn member_fills_once_bytes_arrive_and_keeps_its_loop_flag() {
++        clear_for_tests();
++        set_link_map_json(LINKS).unwrap();
++        let mut m = linked_member("MLC_500:DATA:BRUITS:cri.aif", true);
++        assert!(!m.fill_from_linked());
++        assert!(!m.sound.has_data());
++        set_linked_sound("data/bruits/cri.aif", &wav(2205)).unwrap();
++        assert!(m.fill_from_linked());
++        assert!(m.sound.has_data());
++        assert_eq!(m.info.sample_rate, 22050);
++        assert_eq!(m.info.channels, 1);
++        assert_eq!(m.info.sample_size, 16);
++        assert_eq!(m.info.sample_count, 2205);
++        assert_eq!(m.info.duration, 100);
++        assert!(m.info.loop_enabled);
++        // filled once; a second call changes nothing
++        assert!(!m.fill_from_linked());
++    }
++
++    #[test]
++    fn bytes_before_map_then_map_bumps_generation() {
++        clear_for_tests();
++        set_link_map_json("{}").unwrap();
++        set_linked_sound("data/sons/00_prologue.aif", &wav(3)).unwrap();
++        let mut m = linked_member("A:DATA:SONS:00_Prologue.aif", false);
++        assert_eq!(link_state("A:DATA:SONS:00_Prologue.aif"), LinkState::NoMap);
++        assert!(!m.fill_from_linked());
++        let g = generation();
++        set_link_map_json(LINKS).unwrap();
++        assert!(generation() > g);
++        assert!(m.fill_from_linked());
++        assert_eq!(m.info.sample_count, 3);
++    }
++
++    #[test]
++    fn embedded_and_pathless_members_are_left_alone() {
++        clear_for_tests();
++        set_link_map_json(LINKS).unwrap();
++        set_linked_sound("data/bruits/cri.aif", &wav(4)).unwrap();
++        let mut m = linked_member("A:DATA:BRUITS:cri.aif", false);
++        m.linked_path = None;
++        assert!(!m.fill_from_linked());
++        let mut m = linked_member("A:DATA:BRUITS:cri.aif", false);
++        m.sound = SoundChunk::new(vec![1, 2, 3, 4]);
++        assert!(!m.fill_from_linked());
++        assert_eq!(m.sound.data(), vec![1, 2, 3, 4]);
++    }
++}
+diff --git a/vm-rust/src/player/mod.rs b/vm-rust/src/player/mod.rs
+index ef1ed45..7f524f4 100644
+--- a/vm-rust/src/player/mod.rs
++++ b/vm-rust/src/player/mod.rs
+@@ -34,6 +34,7 @@ pub mod js_lingo_loader;
+ pub mod keyboard;
+ pub mod keyboard_events;
+ pub mod keyboard_map;
++pub mod linked_sound;
+ pub mod mcp;
+ pub mod movie;
+ pub mod net_manager;
+@@ -417,6 +418,9 @@ pub struct DirPlayer {
+     /// Per-sprite QuickTime time model (`movieRate`/`movieTime`), with the
+     /// member it was made for so a member change resets it.
+     pub video_sprite_clocks: HashMap<i16, (CastMemberRef, video::VideoClock)>,
++    /// Linked-sound cache generation this player's cast members were last
++    /// filled against (`linked_sound::fill_player`).
++    pub linked_sound_generation: u64,
+     /// Whether the lazy-load dispatch has fired for a given (sprite,
+     /// cast_lib, cast_member). Prevents the renderer from triggering
+     /// duplicate `createFlashInstance` calls every frame before the
+@@ -828,6 +832,7 @@ impl DirPlayer {
+             flash_frame_buffers: HashMap::new(),
+             video_frame_buffers: HashMap::new(),
+             video_sprite_clocks: HashMap::new(),
++            linked_sound_generation: 0,
+             flash_sprite_loaded: HashSet::new(),
+             flash_ready_sprites: HashSet::new(),
+             flash_lc_connections: std::collections::HashMap::new(),
+@@ -6896,6 +6901,9 @@ fn tick_sound_manager(delta: f64) {
+             NESTED_PLAYERS.get_mut(ACTIVE_PLAYER_ID - 1).and_then(|o| o.as_mut())
+         };
+         if let Some(player) = player_opt {
++            // Linked sound files that arrived since the last tick fill their
++            // members (a no-op when nothing changed).
++            crate::player::linked_sound::fill_player(player);
+             // Aliasing the player via a raw pointer because
+             // SoundManager::update needs `&mut DirPlayer` for
+             // bookkeeping but lives inside the same player.
+diff --git a/vm-rust/src/player/video.rs b/vm-rust/src/player/video.rs
+index 9470b6a..27c1c56 100644
+--- a/vm-rust/src/player/video.rs
++++ b/vm-rust/src/player/video.rs
+@@ -85,11 +85,20 @@ pub fn lookup_in<'a>(
+     map: &'a HashMap<String, LinkEntry>,
+     recorded: &str,
+ ) -> Option<&'a LinkEntry> {
++    lookup_key_in(map, recorded).map(|(_, e)| e)
++}
++
++/// Like `lookup_in`, also returning the map key that matched (lower-case,
++/// `/`-separated, as in links.json).
++pub fn lookup_key_in<'a>(
++    map: &'a HashMap<String, LinkEntry>,
++    recorded: &str,
++) -> Option<(String, &'a LinkEntry)> {
+     let parts = path_components(recorded);
+     for k in (1..=parts.len()).rev() {
+         let key = parts[parts.len() - k..].join("/");
+         if let Some(e) = map.get(&key) {
+-            return Some(e);
++            return Some((key, e));
+         }
+     }
+     None
+@@ -136,6 +145,8 @@ pub fn set_link_map_json(json: &str) -> Result<usize, String> {
+     let map = parse_link_map(json)?;
+     let n = map.len();
+     LINK_MAP.with(|m| *m.borrow_mut() = map);
++    // Linked sound members resolve through the map: look at them again.
++    crate::player::linked_sound::bump_generation();
+     Ok(n)
+ }
+ 
+@@ -144,6 +155,17 @@ pub fn lookup_link(recorded: &str) -> Option<LinkEntry> {
+     LINK_MAP.with(|m| lookup_in(&m.borrow(), recorded).cloned())
+ }
+ 
++/// Look a recorded path up in the global link map, returning the matching
++/// key with the entry.
++pub fn lookup_link_key(recorded: &str) -> Option<(String, LinkEntry)> {
++    LINK_MAP.with(|m| lookup_key_in(&m.borrow(), recorded).map(|(k, e)| (k, e.clone())))
++}
++
++/// True when a link map with at least one entry is installed.
++pub fn has_link_map() -> bool {
++    LINK_MAP.with(|m| !m.borrow().is_empty())
++}
++
+ /// Time model of one video sprite. All times are in ticks (1/60 s); the
+ /// clock is whatever monotonic tick source the caller uses (`the ticks`).
+ #[derive(Clone, Debug, PartialEq)]

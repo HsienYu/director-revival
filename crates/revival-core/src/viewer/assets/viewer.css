@@ -71,3 +71,6 @@ a { color: var(--accent); }
   #filters, #detail { border: 0; border-bottom: 1px solid var(--line); }
   .lingo { grid-template-columns: 1fr; }
 }
+.preview.video video { max-width: 100%; display: block; background: #000; }
+.controls-table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.controls-table th, .controls-table td { text-align: left; vertical-align: top; padding: 4px 8px; border-bottom: 1px solid var(--line, #ddd); }

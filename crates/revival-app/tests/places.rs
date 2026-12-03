@@ -218,3 +218,88 @@ fn a_failed_swap_leaves_the_old_export_alone() {
     assert!(swap_in(&root, &outside, &root.join("Vigilance")).is_err());
     assert!(outside.exists());
 }
+
+fn play_dir(tag: &str) -> PathBuf {
+    let play = tempdir(tag).join("play");
+    std::fs::create_dir_all(play.join("DATA/VIDEOS")).unwrap();
+    std::fs::write(play.join("Menu.dir"), b"RIFX").unwrap();
+    std::fs::write(play.join("Papillon.dir"), b"RIFX").unwrap();
+    std::fs::write(play.join("DATA/VIDEOS/a.mp4"), b"mp4").unwrap();
+    std::fs::write(play.join("unlisted.txt"), b"x").unwrap();
+    play.canonicalize().unwrap()
+}
+
+fn links(play: &std::path::Path, json: &str) {
+    std::fs::write(play.join("links.json"), json).unwrap();
+}
+
+#[test]
+fn a_playable_layout_serves_exactly_what_its_links_list() {
+    use revival_app::places::play_allowlist;
+    let play = play_dir("play-allow");
+    links(
+        &play,
+        r#"{ "start": "Menu.dir", "movies": ["Menu.dir", "Papillon.dir"],
+        "links": { "data/videos/a.mov": { "url": "DATA/VIDEOS/a.mp4", "kind": "video" } } }"#,
+    );
+    let mut got = play_allowlist(&play).unwrap();
+    got.sort();
+    let mut want = vec![
+        play.join("DATA/VIDEOS/a.mp4"),
+        play.join("Menu.dir"),
+        play.join("Papillon.dir"),
+        play.join("links.json"),
+    ];
+    want.sort();
+    assert_eq!(got, want, "not unlisted.txt");
+}
+
+#[test]
+fn hostile_links_files_cannot_reach_outside_the_layout() {
+    use revival_app::places::play_allowlist;
+    let play = play_dir("play-hostile");
+    let outside = play.parent().unwrap().join("secret.txt");
+    std::fs::write(&outside, b"secret").unwrap();
+    std::os::unix::fs::symlink(&outside, play.join("link.mp4")).unwrap();
+    links(
+        &play,
+        r#"{ "start": "../secret.txt", "movies": ["Menu.dir", "/etc/passwd", "../secret.txt", "DATA/../../secret.txt", "%2e%2e/secret.txt"],
+        "links": {
+          "a": { "url": "link.mp4", "kind": "video" },
+          "b": { "url": "DATA/VIDEOS", "kind": "video" },
+          "c": { "url": "missing.mp4", "kind": "video" },
+          "d": { "url": 42, "kind": "video" } } }"#,
+    );
+    let got = play_allowlist(&play).unwrap();
+    assert!(got.iter().all(|p| p.starts_with(&play)), "{got:?}");
+    assert!(
+        !got.iter()
+            .any(|p| p.ends_with("secret.txt") || p.ends_with("link.mp4") || p.ends_with("VIDEOS")),
+        "{got:?}"
+    );
+    assert!(got.contains(&play.join("Menu.dir")));
+    // not JSON, or absurdly large: nothing but an error
+    links(&play, "not json");
+    assert!(play_allowlist(&play).is_err());
+    links(
+        &play,
+        &format!("{{\"movies\": [\"{}\"]}}", "a".repeat(5_000_000)),
+    );
+    assert!(play_allowlist(&play).is_err());
+}
+
+#[test]
+fn served_files_get_their_content_type() {
+    use revival_app::places::content_type;
+    for (name, kind) in [
+        ("Papillon.dir", "application/x-director"),
+        ("X.DXR", "application/x-director"),
+        ("links.json", "application/json"),
+        ("a.mp4", "video/mp4"),
+        ("s.wav", "audio/wav"),
+        ("i.png", "image/png"),
+        ("weird.exe", "application/octet-stream"),
+    ] {
+        assert_eq!(content_type(std::path::Path::new(name)), kind, "{name}");
+    }
+}

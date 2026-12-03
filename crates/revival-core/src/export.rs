@@ -7,22 +7,45 @@
 //! Every name comes from the file and is passed through
 //! [`safe_file_stem`]; existing files are never overwritten, and an output
 //! directory that already holds a `manifest.csv` is refused up front.
+//!
+//! Media linked to external files (with a [`LinkContext`]) go under
+//! `linked/`, mirroring where they were found next to the movie (sounds as
+//! WAV, videos as H.264 MP4, images copied), with `linked/map.json` mapping
+//! each recorded path to its output (or `null` when it was not found).
 
 use crate::bitmap::{self, Image};
 use crate::cast::{self, Member, MemberKind};
 use crate::error::{Error, Result};
+use crate::linked::{self, Resolved};
 use crate::paths::safe_file_stem;
 use crate::riff::Movie;
 use crate::text::Encoding;
+use crate::video::VideoConverter;
 use crate::{media, sound, text};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Where a movie lives, for its linked files.
+#[derive(Debug, Clone)]
+pub struct LinkContext {
+    /// The folder the movie was in (a projector's folder for its movies).
+    pub movie_dir: PathBuf,
+    /// The project's top folder: linked files are looked for from
+    /// `movie_dir` up to here, never above.
+    pub root: PathBuf,
+    /// Converts linked video; `None` leaves videos unconverted (noted).
+    pub video: Option<VideoConverter>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     /// Text encoding; `None` uses the platform default (see [`text`]).
     pub encoding: Option<&'static Encoding>,
+    /// Look for and export linked files; `None` only reports their paths.
+    pub linked: Option<LinkContext>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,9 +125,14 @@ fn png_rgb(img: &Image) -> std::result::Result<Vec<u8>, String> {
 
 enum Outcome {
     Exported(String),
+    /// Exported, with a note for the manifest.
+    ExportedWithNote(String, String),
     Unsupported(String),
     Skipped(String),
 }
+
+/// A linked file's output and manifest note, or why it was not exported.
+type LinkedResult = std::result::Result<(String, String), String>;
 
 /// What every member export needs from the movie and the caller.
 struct Ctx<'c, 'a> {
@@ -112,6 +140,131 @@ struct Ctx<'c, 'a> {
     members: &'c [Member<'a>],
     opts: &'c Options,
     out: &'c Path,
+    /// Linked files already exported (several members may share one).
+    linked_done: RefCell<HashMap<PathBuf, LinkedResult>>,
+    /// Recorded path -> output, for `linked/map.json`.
+    linked_map: RefCell<Vec<(String, Option<String>)>>,
+}
+
+/// Extensions handled as linked sounds, videos and images.
+const SOUND_EXT: &[&str] = &["aif", "aiff", "aifc", "wav"];
+const VIDEO_EXT: &[&str] = &["mov", "qt", "avi", "mp4", "m4v", "mpg", "mpeg", "dv"];
+const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp"];
+
+/// The member has its media inside the movie (so a linked path is history).
+fn embedded(m: &Member) -> bool {
+    match m.kind {
+        MemberKind::Bitmap => m.child(b"BITD").is_some(),
+        MemberKind::Sound => m.child(b"sndH").is_some() || m.child(b"snd ").is_some(),
+        _ => m.child(b"STXT").is_some(),
+    }
+}
+
+/// `linked/<path relative to the root>`, each component made safe, with
+/// the extension replaced by `ext`.
+pub(crate) fn linked_rel(root: &Path, found: &Path, ext: &str) -> Option<String> {
+    let rel = found.strip_prefix(root).ok()?;
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| safe_file_stem(&c.as_os_str().to_string_lossy()))
+        .collect();
+    let last = parts.pop()?;
+    let stem = Path::new(&last).file_stem()?.to_string_lossy().into_owned();
+    parts.push(format!("{stem}.{ext}"));
+    Some(format!("linked/{}", parts.join("/")))
+}
+
+/// Export the external file a member links to. Ok((output, note)) or the
+/// reason it could not be exported.
+fn export_linked_file(
+    ctx: &Ctx,
+    link: &LinkContext,
+    found: &Path,
+) -> std::result::Result<(String, String), String> {
+    let root = link.root.canonicalize().map_err(|e| e.to_string())?;
+    let shown = found
+        .strip_prefix(&root)
+        .map_or_else(|_| found.display().to_string(), |r| r.display().to_string());
+    let ext = found
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let bad = |why: String| format!("linked file {shown}: {why}");
+    if SOUND_EXT.contains(&ext.as_str()) {
+        let bytes = std::fs::read(found).map_err(|e| bad(e.to_string()))?;
+        let wav = if ext == "wav" {
+            if bytes.get(0..4) != Some(b"RIFF") || bytes.get(8..12) != Some(b"WAVE") {
+                return Err(bad("not a WAV file".into()));
+            }
+            bytes
+        } else {
+            sound::aiff_to_wav(&bytes).map_err(|e| bad(e.to_string()))?
+        };
+        let rel =
+            linked_rel(&root, found, "wav").ok_or_else(|| bad("outside the project".into()))?;
+        write_new(ctx.out, &rel, &wav)?;
+        Ok((rel, format!("linked {shown}")))
+    } else if VIDEO_EXT.contains(&ext.as_str()) {
+        let Some(video) = &link.video else {
+            return Err(bad("video not converted: ffmpeg was not found".into()));
+        };
+        let rel =
+            linked_rel(&root, found, "mp4").ok_or_else(|| bad("outside the project".into()))?;
+        video
+            .convert(found, &ctx.out.join(&rel))
+            .map_err(|e| bad(text::for_terminal(&e.to_string(), 300)))?;
+        Ok((rel, format!("linked {shown}, converted to H.264 MP4")))
+    } else if IMAGE_EXT.contains(&ext.as_str()) {
+        let bytes = std::fs::read(found).map_err(|e| bad(e.to_string()))?;
+        let rel =
+            linked_rel(&root, found, &ext).ok_or_else(|| bad("outside the project".into()))?;
+        write_new(ctx.out, &rel, &bytes)?;
+        Ok((rel, format!("linked {shown}")))
+    } else {
+        Err(bad(format!("files of type .{ext} are not exported")))
+    }
+}
+
+/// A member whose media is in an external file.
+fn export_linked(ctx: &Ctx, recorded: &str) -> std::result::Result<Outcome, String> {
+    let Some(link) = &ctx.opts.linked else {
+        return Ok(Outcome::Unsupported(format!(
+            "linked external file: {recorded}"
+        )));
+    };
+    let shown = text::for_terminal(recorded, 300);
+    let result = match linked::resolve(recorded, &link.movie_dir, &link.root) {
+        Resolved::Missing => Err(format!("linked file not found next to the movie: {shown}")),
+        Resolved::Ambiguous(list) => Err(format!(
+            "linked file {shown} matches {} files; none was chosen",
+            list.len()
+        )),
+        Resolved::Found(found) => {
+            let done = ctx.linked_done.borrow().get(&found).cloned();
+            match done {
+                Some(r) => r,
+                None => {
+                    let r = export_linked_file(ctx, link, &found);
+                    ctx.linked_done.borrow_mut().insert(found, r.clone());
+                    r
+                }
+            }
+        }
+    };
+    {
+        // several members may record the same file: one map entry each
+        let mut map = ctx.linked_map.borrow_mut();
+        if !map.iter().any(|(r, _)| r == recorded) {
+            map.push((
+                recorded.to_owned(),
+                result.as_ref().ok().map(|(rel, _)| rel.clone()),
+            ));
+        }
+    }
+    Ok(match result {
+        Ok((rel, note)) => Outcome::ExportedWithNote(rel, note),
+        Err(why) => Outcome::Unsupported(why),
+    })
 }
 
 fn export_member(
@@ -121,6 +274,11 @@ fn export_member(
     stem: &str,
     row: &mut Row,
 ) -> std::result::Result<Outcome, String> {
+    if let Some(recorded) = &m.linked_file
+        && !embedded(m)
+    {
+        return export_linked(ctx, recorded);
+    }
     let (movie, members, opts, out) = (ctx.movie, ctx.members, ctx.opts, ctx.out);
     let unsupported = |e: Error| match e {
         Error::Unsupported(why) => Ok(Outcome::Unsupported(why)),
@@ -212,6 +370,8 @@ pub fn export_movie(data: &[u8], out: &Path, opts: &Options) -> Result<Report> {
         members: &members,
         opts,
         out,
+        linked_done: RefCell::new(HashMap::new()),
+        linked_map: RefCell::new(Vec::new()),
     };
     let mut report = Report::default();
     for m in &members {
@@ -236,6 +396,11 @@ pub fn export_movie(data: &[u8], out: &Path, opts: &Options) -> Result<Report> {
             Ok(Outcome::Exported(rel)) => {
                 row.file = Some(rel);
                 row.status = "exported";
+            }
+            Ok(Outcome::ExportedWithNote(rel, note)) => {
+                row.file = Some(rel);
+                row.status = "exported";
+                row.note = note;
             }
             Ok(Outcome::Unsupported(why)) => {
                 row.status = "unsupported";
@@ -301,6 +466,22 @@ pub fn export_movie(data: &[u8], out: &Path, opts: &Options) -> Result<Report> {
         ];
         csv.push_str(&fields.join(","));
         csv.push('\n');
+    }
+    let map = ctx.linked_map.into_inner();
+    if !map.is_empty() {
+        let entries: Vec<String> = map
+            .iter()
+            .map(|(recorded, rel)| {
+                format!(
+                    "  {}: {}",
+                    crate::viewer::json_string(recorded),
+                    rel.as_deref()
+                        .map_or_else(|| "null".to_owned(), crate::viewer::json_string)
+                )
+            })
+            .collect();
+        let json = format!("{{\n{}\n}}\n", entries.join(",\n"));
+        write_new(out, "linked/map.json", json.as_bytes()).map_err(Error::Malformed)?;
     }
     write_new(out, "manifest.csv", csv.as_bytes()).map_err(Error::Malformed)?;
     Ok(report)

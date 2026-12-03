@@ -49,6 +49,7 @@ fn entry(out_dir: &Path, fp: &str) -> Entry {
             failed: 0,
             lingo: "2".into(),
             error: None,
+            controls: None,
         }],
     }
 }
@@ -204,4 +205,80 @@ fn a_moved_source_is_reported_not_dropped() {
     let root = tmp("root");
     let e = entry(&export(&root, "Vigilance"), FP);
     assert!(!e.source_exists());
+}
+
+#[test]
+fn the_fingerprint_covers_the_linked_files_found_with_the_input() {
+    use revival_app::library::fingerprint_with_links;
+    let plain = fingerprint(b"XFIR", None);
+    // no linked files: the same as before linked files were considered
+    assert_eq!(fingerprint_with_links(b"XFIR", None, &[]), plain);
+    let a = fingerprint_with_links(b"XFIR", None, &[("DATA/x.aif".into(), 10)]);
+    let b = fingerprint_with_links(b"XFIR", None, &[("DATA/x.aif".into(), 11)]);
+    let c = fingerprint_with_links(b"XFIR", None, &[("DATA/y.aif".into(), 10)]);
+    assert!(a != plain && a != b && a != c && b != c);
+    // a name cannot be shifted into the size to collide
+    let d = fingerprint_with_links(b"XFIR", None, &[("DATA/x.aif1".into(), 0)]);
+    assert_ne!(a, d);
+}
+
+#[test]
+fn a_disc_image_is_fingerprinted_by_streaming_its_bytes() {
+    use revival_app::library::fingerprint_file;
+    let dir = tmp("fpfile");
+    let a = dir.join("a.iso");
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&a, &data).unwrap();
+    // the same as fingerprinting the bytes in memory
+    assert_eq!(
+        fingerprint_file(&a, None).unwrap(),
+        fingerprint(&data, None)
+    );
+    assert_ne!(
+        fingerprint_file(&a, Some("big5")).unwrap(),
+        fingerprint_file(&a, None).unwrap()
+    );
+    assert!(fingerprint_file(&dir.join("missing.iso"), None).is_err());
+}
+
+#[test]
+fn a_folder_fingerprint_changes_when_a_movie_changes_at_the_same_size() {
+    use revival_app::library::fingerprint_folder;
+    // two movie files that differ in content but not in size
+    let make = |tag: &str, byte: u8| {
+        let root = tmp(tag);
+        let mut m = b"RIFX\0\0\0\0MV93".to_vec();
+        m.extend(std::iter::repeat_n(byte, 64));
+        std::fs::write(root.join("Main.dir"), m).unwrap();
+        root
+    };
+    let (a, b) = (make("ffa", 1), make("ffb", 2));
+    let fa = fingerprint_folder(&a, None).unwrap();
+    assert_eq!(fa, fingerprint_folder(&a, None).unwrap(), "stable");
+    assert_ne!(
+        fa,
+        fingerprint_folder(&b, None).unwrap(),
+        "content, not only size"
+    );
+    assert_ne!(
+        fa,
+        fingerprint_folder(&a, Some("big5")).unwrap(),
+        "encoding"
+    );
+}
+
+#[test]
+fn entries_saved_before_controls_existed_still_load() {
+    let root = tmp("oldjson");
+    let state = tmp("oldstate");
+    let dir = export(&root, "Old");
+    let json = format!(
+        "{{\"entries\":[{{\"id\":\"aaaaaaaaaaaa\",\"fingerprint\":\"{FP}\",\"encoding\":null,\"source\":\"/x\",\"title\":\"Old\",\"out_dir\":{:?},\"added\":1,\"incomplete\":0,\"lingo_available\":true,\"viewer\":true,\"movies\":[{{\"label\":\"Old_1\",\"rel_dir\":\"\",\"exported\":1,\"unsupported\":0,\"skipped\":0,\"failed\":0,\"lingo\":\"0\",\"error\":null}}]}}]}}",
+        dir.to_string_lossy()
+    );
+    std::fs::write(state.join("library.json"), json).unwrap();
+    let (lib, note) = Library::load(&state.join("library.json"), &root);
+    assert!(note.is_none(), "{note:?}");
+    assert_eq!(lib.entries.len(), 1);
+    assert_eq!(lib.entries[0].movies[0].controls, None);
 }

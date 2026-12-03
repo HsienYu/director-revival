@@ -61,6 +61,8 @@ pub struct MovieView {
     pub error: Option<String>,
     /// `revival://localhost/<export>/<movie path>`, if the movie can be played.
     pub play_url: Option<String>,
+    /// One-line summary of the mouse and keyboard controls, when known.
+    pub controls: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -80,6 +82,9 @@ pub struct ExportView {
     pub lingo_available: bool,
     /// `<export>/site/` has been written.
     pub site: bool,
+    /// `revival://` URL of the start movie of the playable layout
+    /// (`play/`), when the export has one: the whole work in one player.
+    pub play_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -134,6 +139,22 @@ async fn choose_file(window: tauri::Window, app: tauri::AppHandle) -> Option<Str
 }
 
 #[tauri::command]
+async fn choose_folder(window: tauri::Window, app: tauri::AppHandle) -> Option<String> {
+    require_main(&window).ok()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("Choose a folder or mounted disc with a Director work")
+            .blocking_pick_folder()
+            .and_then(|p| p.into_path().ok())
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tauri::command]
 async fn export_file(
     window: tauri::Window,
     app: tauri::AppHandle,
@@ -159,6 +180,7 @@ fn encoding_label(encoding: Option<&str>) -> Result<Option<String>, String> {
 
 /// Export `input` into `out_dir` and describe the result as a library entry.
 fn export_entry(
+    source: &pipeline::Source,
     input: &std::path::Path,
     out_dir: &std::path::Path,
     final_dir: &std::path::Path,
@@ -167,17 +189,17 @@ fn export_entry(
 ) -> Result<Entry, String> {
     let decompiler = Decompiler::locate();
     let lingo_available = decompiler.is_some();
-    let request = pipeline::Request {
-        input,
-        out_dir,
-        options: Options {
-            encoding: encoding.and_then(text::encoding_for_label),
-        },
-        decompiler,
-        viewer: true,
+    let options = Options {
+        encoding: encoding.and_then(text::encoding_for_label),
+        ..Options::default()
     };
-    let summary =
-        pipeline::export_input(&request).map_err(|e| text::for_terminal(&e.to_string(), 2000))?;
+    let linking = Some(pipeline::Linking {
+        root: None,
+        video: revival_core::video::VideoConverter::locate(),
+    });
+    let summary = source
+        .export(out_dir, &options, decompiler, linking)
+        .map_err(|e| text::for_terminal(&e.to_string(), 2000))?;
     let incomplete = summary.failed();
     let movies = summary
         .movies
@@ -200,6 +222,7 @@ fn export_entry(
                     Lingo::Failed(e) => format!("failed: {}", text::for_terminal(e, 600)),
                 },
                 error: m.outcome.as_ref().err().map(|e| text::for_terminal(e, 600)),
+                controls: m.controls.as_ref().map(|c| c.summary()),
             }
         })
         .collect();
@@ -251,6 +274,7 @@ fn view_of(app: &tauri::AppHandle, e: &Entry, reused: bool) -> ExportView {
             failed: m.failed,
             lingo: m.lingo.clone(),
             error: m.error.clone(),
+            controls: m.controls.clone(),
             play_url: index.and_then(|i| {
                 let (_, real) = files.iter().find(|(label, _)| *label == m.label)?;
                 let rel = real.strip_prefix(&root).ok()?;
@@ -263,6 +287,28 @@ fn view_of(app: &tauri::AppHandle, e: &Entry, reused: bool) -> ExportView {
             }),
         })
         .collect();
+    // a project's playable layout: serve exactly what its links.json lists
+    let play_url = index.and_then(|i| {
+        let play = e.out_dir.join("play");
+        let allow = places::play_allowlist(&play).ok()?;
+        let start = std::fs::read(play.join("links.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| v.get("start").and_then(|s| s.as_str()).map(str::to_owned))?;
+        let start_file = play.join(&start).canonicalize().ok()?;
+        if !allow.contains(&start_file) {
+            return None;
+        }
+        if let Ok(mut list) = app.state::<Playable>().0.lock() {
+            for f in allow {
+                if !list.contains(&f) {
+                    list.push(f);
+                }
+            }
+        }
+        let rel = start_file.strip_prefix(&root).ok()?;
+        Some(format!("{PLAY_ORIGIN}{i}/{}", places::encode_path(rel)))
+    });
     let viewer = e.out_dir.join("index.html");
     ExportView {
         id: e.id.clone(),
@@ -276,7 +322,34 @@ fn view_of(app: &tauri::AppHandle, e: &Entry, reused: bool) -> ExportView {
         incomplete: e.incomplete,
         lingo_available: e.lingo_available,
         site: e.out_dir.join("site").join("index.html").is_file(),
+        play_url,
     }
+}
+
+/// Open what the user gave (file, folder or disc image) and fingerprint it
+/// for the library: a file by its bytes and the linked files found next to
+/// it, a folder by the content of the Director files it would export and
+/// their linked files, a disc image by its bytes.
+fn open_and_fingerprint(
+    input: &std::path::Path,
+    encoding: Option<&str>,
+) -> Result<(pipeline::Source, String), String> {
+    let source =
+        pipeline::open_source(input).map_err(|e| text::for_terminal(&e.to_string(), 2000))?;
+    let fp = match &source {
+        pipeline::Source::File(p) => {
+            let data = revival_core::container::open(p)
+                .map_err(|e| text::for_terminal(&e.to_string(), 2000))?
+                .data;
+            let links = pipeline::linked_files(p, &pipeline::Linking::default());
+            library::fingerprint_with_links(&data, encoding, &links)
+        }
+        pipeline::Source::Folder(root) => library::fingerprint_folder(root, encoding)?,
+        pipeline::Source::Disc { image, .. } => {
+            library::fingerprint_file(image, encoding).map_err(|e| e.to_string())?
+        }
+    };
+    Ok((source, fp))
 }
 
 fn run_export(
@@ -286,11 +359,7 @@ fn run_export(
 ) -> Result<ExportView, String> {
     let input = PathBuf::from(path);
     let encoding = encoding_label(encoding)?;
-    let data = revival_core::container::open(&input)
-        .map_err(|e| text::for_terminal(&e.to_string(), 2000))?
-        .data;
-    let fp = library::fingerprint(&data, encoding.as_deref());
-    drop(data);
+    let (source, fp) = open_and_fingerprint(&input, encoding.as_deref())?;
     let state = app.state::<LibraryState>();
     // the same file with the same encoding: show the export it already has
     let known = state
@@ -302,13 +371,19 @@ fn run_export(
         return Ok(view_of(app, &entry, true));
     }
     let root = export_root(app)?;
-    let title = input
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    // a folder keeps its whole name (no extension to drop)
+    let title = if matches!(source, pipeline::Source::Folder(_)) {
+        input.file_name()
+    } else {
+        input.file_stem()
+    }
+    .unwrap_or_default()
+    .to_string_lossy()
+    .into_owned();
     let out_dir = places::allocate_output(&root, &title).map_err(|e| e.to_string())?;
-    let entry = export_entry(&input, &out_dir, &out_dir, encoding.as_deref(), fp)?;
+    let entry = export_entry(&source, &input, &out_dir, &out_dir, encoding.as_deref(), fp)?;
+    // a disc image is detached now
+    drop(source);
     let view = view_of(app, &entry, false);
     let mut lib = state.lib.lock().map_err(|e| e.to_string())?;
     lib.upsert(entry);
@@ -377,7 +452,9 @@ fn run_export_site(app: &tauri::AppHandle, id: &str) -> Result<String, String> {
         polyfill: &polyfill.bytes,
         license: &license.bytes,
     };
-    let dir = site::build(&entry.out_dir, &entry.title, &movies, &assets)
+    let play = entry.out_dir.join("play");
+    let play = play.join("links.json").is_file().then_some(play.as_path());
+    let dir = site::build_with_play(&entry.out_dir, &entry.title, &movies, play, &assets)
         .map_err(|e| format!("could not write the site: {e}"))?;
     register_export(app, &entry.out_dir);
     Ok(dir.to_string_lossy().into_owned())
@@ -453,14 +530,11 @@ fn run_reexport(app: &tauri::AppHandle, id: &str) -> Result<ExportView, String> 
             text::for_terminal(&old.source.to_string_lossy(), 600)
         ));
     }
-    let data = revival_core::container::open(&old.source)
-        .map_err(|e| text::for_terminal(&e.to_string(), 2000))?
-        .data;
-    let fp = library::fingerprint(&data, old.encoding.as_deref());
-    drop(data);
+    let (source, fp) = open_and_fingerprint(&old.source, old.encoding.as_deref())?;
     let root = export_root(app)?;
     let scratch = places::allocate_scratch(&root, &old.title).map_err(|e| e.to_string())?;
     let entry = match export_entry(
+        &source,
         &old.source,
         &scratch,
         &old.out_dir,
@@ -473,6 +547,8 @@ fn run_reexport(app: &tauri::AppHandle, id: &str) -> Result<ExportView, String> 
             return Err(e);
         }
     };
+    // a disc image is detached now
+    drop(source);
     if let Err(e) = places::swap_in(&root, &old.out_dir, &scratch) {
         let _ = std::fs::remove_dir_all(&scratch);
         return Err(format!("could not replace the old export: {e}"));
@@ -575,10 +651,12 @@ fn serve_revival(
         .lock()
         .map(|l| l.clone())
         .unwrap_or_default();
-    match places::serve_allowed(&exports, &playable, request.uri().path())
-        .and_then(|p| std::fs::read(p).ok())
-    {
-        Some(bytes) => respond(200, bytes, "application/x-director"),
+    match places::serve_allowed(&exports, &playable, request.uri().path()).and_then(|p| {
+        std::fs::read(&p)
+            .ok()
+            .map(|b| (places::content_type(&p), b))
+    }) {
+        Some((kind, bytes)) => respond(200, bytes, kind),
         None => respond(404, Vec::new(), "text/plain"),
     }
 }
@@ -780,6 +858,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             choose_file,
+            choose_folder,
             export_file,
             open_in_browser,
             reveal_in_finder,

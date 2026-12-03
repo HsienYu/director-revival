@@ -1,0 +1,1233 @@
+diff --git a/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs b/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
+index 5c4a383..2887dd2 100644
+--- a/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
++++ b/vm-rust/src/player/handlers/datum_handlers/sound_channel.rs
+@@ -58,6 +58,183 @@ pub struct SoundSegment {
+     // into the sequence of members, so we only need to track the current member and its loop info.
+ }
+ 
++/// The timing properties of one sound entry, as Lingo gives them to
++/// `queue()`, `setPlayList()` or `play([...])`, in milliseconds.
++///
++/// Director semantics (Director 8 "Sound Lingo"; Director MX 2004 Scripting
++/// Dictionary, sound channel queue/setPlayList/play):
++/// - `#startTime`: playback starts that far into the sound.
++/// - `#endTime`: playback stops there (default: the end of the sound).
++/// - `#loopStartTime`/`#loopEndTime`: the loop region (default: startTime to
++///   endTime, i.e. the whole played range).
++/// - `#loopCount`: how many times the loop region plays; 0 loops forever,
++///   absent is 1, negative values are invalid.
++///
++/// A time that is absent, VOID, or negative (movies pass -1 for "none") is
++/// `None`.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct SegmentTiming {
++    pub start_ms: Option<f64>,
++    pub end_ms: Option<f64>,
++    pub loop_count: i32,
++    pub loop_start_ms: Option<f64>,
++    pub loop_end_ms: Option<f64>,
++}
++
++impl Default for SegmentTiming {
++    fn default() -> Self {
++        Self { start_ms: None, end_ms: None, loop_count: 1, loop_start_ms: None, loop_end_ms: None }
++    }
++}
++
++/// How one AudioBufferSourceNode (plus an optional second one for the part
++/// after a finite loop) plays an entry. All times in seconds of the buffer.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct PlaybackPlan {
++    /// `offset` argument of `start(when, offset, duration)`.
++    pub offset: f64,
++    /// Where the entry ends (`#endTime` or the end of the sound).
++    pub end: f64,
++    /// The node's `loop`/`loopStart`/`loopEnd`, when it loops.
++    pub loop_region: Option<(f64, f64)>,
++    /// 0 = loop forever, otherwise how often the loop region plays.
++    pub loop_count: i32,
++    /// `duration` argument of `start()` (total time including loops); `None`
++    /// plays to the end of the buffer or, when looping, forever.
++    pub head_duration: Option<f64>,
++    /// A second node started `head_duration` after the first, playing
++    /// `(offset, duration)`: the rest of the sound after a finite loop.
++    pub tail: Option<(f64, f64)>,
++}
++
++const PLAN_EPS: f64 = 0.001;
++
++/// `#loopCount` of an entry: absent (or not a number) is 1, 0 is "forever",
++/// a negative count is rejected (`None`).
++pub fn entry_loop_count(value: Option<&Datum>) -> Option<i32> {
++    let n = match value {
++        Some(Datum::Int(n)) => *n,
++        Some(Datum::Float(f)) => *f as i32,
++        _ => 1,
++    };
++    if n < 0 { None } else { Some(n) }
++}
++
++/// A time property of an entry in milliseconds; absent, VOID, non-numeric or
++/// negative is `None`.
++pub fn entry_time_ms(value: Option<&Datum>) -> Option<f64> {
++    let v = match value {
++        Some(Datum::Int(n)) => *n as f64,
++        Some(Datum::Float(f)) => *f,
++        _ => return None,
++    };
++    if v.is_finite() && v >= 0.0 { Some(v) } else { None }
++}
++
++impl PlaybackPlan {
++    /// Turn an entry's timing into node parameters. `sound_secs` is the
++    /// length of the sound (an MP3 trimmed to its declared length counts as
++    /// that length); `buffer_secs` the decoded buffer's, which may be longer.
++    /// Times outside the sound are clamped into it. `Err` for a negative
++    /// loop count.
++    pub fn new(t: &SegmentTiming, sound_secs: f64, buffer_secs: f64) -> Result<Self, String> {
++        if t.loop_count < 0 {
++            return Err(format!("invalid loopCount {}", t.loop_count));
++        }
++        let len = sound_secs.max(0.0);
++        let end = match t.end_ms {
++            Some(e) if e > 0.0 => (e / 1000.0).min(len),
++            _ => len,
++        };
++        let start = (t.start_ms.unwrap_or(0.0) / 1000.0).clamp(0.0, end);
++        let mut ls = t.loop_start_ms.map(|v| v / 1000.0).unwrap_or(start).clamp(0.0, end);
++        let mut le = match t.loop_end_ms {
++            Some(v) if v > 0.0 => (v / 1000.0).clamp(0.0, end),
++            _ => end,
++        };
++        if le - ls < PLAN_EPS {
++            // An empty or inverted loop region: loop the played range.
++            ls = start;
++            le = end;
++        }
++        // Stop with a duration only when the entry ends before the buffer.
++        let ends_early = end < buffer_secs - PLAN_EPS;
++        let once = PlaybackPlan {
++            offset: start,
++            end,
++            loop_region: None,
++            loop_count: 1,
++            head_duration: if ends_early { Some(end - start) } else { None },
++            tail: None,
++        };
++        // Nothing to loop, a single pass, or a region already behind the
++        // start point: play start..end once.
++        if t.loop_count == 1 || le - ls < PLAN_EPS || start >= le - PLAN_EPS {
++            return Ok(once);
++        }
++        if t.loop_count == 0 {
++            return Ok(PlaybackPlan {
++                loop_region: Some((ls, le)),
++                loop_count: 0,
++                head_duration: None,
++                ..once
++            });
++        }
++        let n = t.loop_count as f64;
++        let head = (le - start) + (n - 1.0) * (le - ls);
++        let tail = if end - le > PLAN_EPS { Some((le, end - le)) } else { None };
++        Ok(PlaybackPlan {
++            loop_region: Some((ls, le)),
++            loop_count: t.loop_count,
++            head_duration: Some(head),
++            tail,
++            ..once
++        })
++    }
++
++    /// A plan that is a plain `start()` of the whole buffer.
++    pub fn is_plain(&self) -> bool {
++        self.offset == 0.0 && self.loop_region.is_none() && self.head_duration.is_none() && self.tail.is_none()
++    }
++
++    /// How long the entry plays in seconds; `None` when it loops forever.
++    pub fn total_secs(&self) -> Option<f64> {
++        if self.loop_count == 0 && self.loop_region.is_some() {
++            return None;
++        }
++        let head = self.head_duration.unwrap_or(self.end - self.offset);
++        Some(head + self.tail.map_or(0.0, |(_, d)| d))
++    }
++
++    /// Position in the sound (seconds) after `elapsed` seconds of playback.
++    pub fn position_secs(&self, elapsed: f64) -> f64 {
++        let elapsed = elapsed.max(0.0);
++        let p = self.offset + elapsed;
++        if let Some((ls, le)) = self.loop_region {
++            if p < le {
++                return p;
++            }
++            let wrap = ls + (p - le) % (le - ls);
++            return match self.head_duration {
++                Some(hd) if self.loop_count != 0 && elapsed >= hd => (le + (elapsed - hd)).min(self.end),
++                _ => wrap,
++            };
++        }
++        p.min(self.end)
++    }
++}
++
++/// What plays after the current sound ends (or after playNext).
++#[derive(Debug)]
++pub enum NextAction {
++    /// Nothing; the channel is idle.
++    Idle,
++    /// Replay a bare member, or play a queued one.
++    Play(DatumRef),
++    /// Play a playlist entry.
++    PlayFromPlaylist(DatumRef),
++}
++
+ pub struct SoundChannelDatumHandlers {}
+ 
+ impl SoundChannelDatumHandlers {
+@@ -279,7 +456,13 @@ impl SoundChannelDatumHandlers {
+             Some(BuiltInSymbol::EndTime) => Ok(Datum::Float(channel.end_time as f64)),
+             Some(BuiltInSymbol::LoopStartTime) => Ok(Datum::Float(channel.loop_start_time as f64)),
+             Some(BuiltInSymbol::LoopEndTime) => Ok(Datum::Float(channel.loop_end_time as f64)),
+-            Some(BuiltInSymbol::ElapsedTime) => Ok(Datum::Float(channel.elapsed_time as f64)),
++            // Milliseconds since the sound started, loops included and
++            // without its #startTime (currentTime has the position).
++            Some(BuiltInSymbol::ElapsedTime) => Ok(Datum::Float(if channel.status == SoundStatus::Playing {
++                channel.playing_secs() * 1000.0
++            } else {
++                channel.elapsed_time * 1000.0
++            })),
+             Some(BuiltInSymbol::SampleRate) => Ok(Datum::Int(channel.sample_rate.try_into().unwrap())),
+             Some(BuiltInSymbol::SampleCount) => Ok(Datum::Int(channel.sample_count.try_into().unwrap())),
+             Some(BuiltInSymbol::ChannelCount) => Ok(Datum::Int(channel.channel_count.into())),
+@@ -291,7 +474,9 @@ impl SoundChannelDatumHandlers {
+                 }
+             }
+             Some(BuiltInSymbol::CurrentTime) => {
+-                let ct = if channel.status == SoundStatus::Playing {
++                let ct = if channel.status == SoundStatus::Playing && channel.plan.is_some() {
++                    channel.playhead_ms()
++                } else if channel.status == SoundStatus::Playing {
+                     let elapsed = channel.audio_context.as_ref().map_or(0.0, |ctx| ctx.current_time()) - channel.playback_start_context_time;
+                     (channel.start_time + elapsed * 1000.0).min(channel.get_duration() as f64)
+                 } else {
+@@ -633,7 +818,7 @@ impl SoundChannelDatumHandlers {
+ 
+             if let Datum::PropList(props, _) = segment_datum {
+                 let mut member_value: Option<Datum> = None;
+-                let mut loopcount_value: Option<i32> = None;
++                let mut loopcount_value: Option<Datum> = None;
+ 
+                 for (key_ref, value_ref) in props {
+                     let key = player.get_datum(&key_ref);
+@@ -645,24 +830,19 @@ impl SoundChannelDatumHandlers {
+                                 member_value = Some(value.clone());
+                             }
+                             Some(BuiltInSymbol::LoopCount) => {
+-                                if let Datum::Int(n) = value {
+-                                    loopcount_value = Some(n);
+-                                }
++                                loopcount_value = Some(value);
+                             }
+                             _ => {}
+                         }
+                     }
+                 }
+ 
+-                // Validate and push
+-                // Default loopCount to 1 when not provided (consistent with queue() and set_playlist())
+-                let loop_count = loopcount_value.unwrap_or(1);
+-
+-                match (member_value, loop_count) {
+-                    // ✅ valid member and positive loopCount
+-                    (Some(_member_val), loop_count) if loop_count > 0 => {
++                // #loopCount: absent is 1, 0 loops forever, negative is
++                // invalid (entry_loop_count).
++                match (member_value, entry_loop_count(loopcount_value.as_ref())) {
++                    (Some(_), Some(loop_count)) => {
+                         // Store the original proplist ref (not the extracted member datum)
+-                        // to match queue() behavior - play_segment_for_member extracts #member from proplist
++                        // to match queue() behavior; start_sound reads its #member and timing.
+                         segments.push(SoundSegment {
+                             member_ref: segment_ref.clone(),
+                             loop_count,
+@@ -670,26 +850,12 @@ impl SoundChannelDatumHandlers {
+                         });
+                         playlist.push(segment_ref.clone());
+                     }
+-
+-                    // ⚠️ loopCount == 0
+-                    (Some(_), 0) => {
+-                        warn!("  ⚠️ Skipped: loopCount is 0 (nothing to play)");
+-                    }
+-
+-                    // ⚠️ loopCount negative (invalid)
+-                    (Some(_), loop_count) if loop_count < 0 => {
+-                        debug!("  ⚠️ Skipped: invalid negative loopCount ({})", loop_count);
++                    (Some(_), None) => {
++                        debug!("  ⚠️ Skipped entry {}: negative loopCount", idx + 1);
+                     }
+-
+-                    // ⚠️ missing member entirely
+                     (None, _) => {
+                         warn!("  ⚠️ Skipped: missing member property");
+                     }
+-
+-                    // 🧩 fallback (compiler exhaustiveness guard)
+-                    _ => {
+-                        debug!("  ⚠️ Unexpected combination of properties — skipped");
+-                    }
+                 }
+             } else {
+                 warn!("  ⚠️ Skipped: item is not a PropList");
+@@ -1184,6 +1350,17 @@ pub struct SoundChannel {
+     /// Director is while it reads a linked file) and starts the sound once
+     /// the bytes are there.
+     pub pending_linked: Option<PendingLinked>,
++
++    /// Timing of the entry now playing (or about to): read from its
++    /// property list when it starts.
++    pub timing: SegmentTiming,
++    /// The entry came as a property list, so its loops are played by the
++    /// audio node (`plan`) and the `ended` event means it is finished.
++    pub native_loops: bool,
++    /// How the current source node(s) play the entry.
++    pub plan: Option<PlaybackPlan>,
++    /// Second node of a finite loop with a part after the loop region.
++    pub tail_node: Option<Rc<AudioBufferSourceNode>>,
+ }
+ 
+ #[derive(Clone)]
+@@ -1475,6 +1652,10 @@ impl SoundChannel {
+             playback_start_context_time: 0.0,
+             next_cue_index: 0,
+             pending_linked: None,
++            timing: SegmentTiming::default(),
++            native_loops: false,
++            plan: None,
++            tail_node: None,
+         }
+     }
+ 
+@@ -1904,7 +2085,7 @@ impl SoundChannel {
+     }
+ 
+     pub fn start_sound(self_rc: Rc<RefCell<Self>>, member_ref: DatumRef) {
+-        let (channel_num, audio_context, loop_count) = {
++        let (channel_num, audio_context) = {
+             let mut this = self_rc.borrow_mut();
+             
+             if let Some(ref ctx) = this.audio_context {
+@@ -1933,7 +2114,7 @@ impl SoundChannel {
+                 return;
+             }
+             
+-            (this.channel_num, this.audio_context.clone().unwrap(), this.loop_count)
++            (this.channel_num, this.audio_context.clone().unwrap())
+         };
+ 
+         // Resolve the member against the ACTIVE player, not always the host: a
+@@ -1968,6 +2149,47 @@ impl SoundChannel {
+             _ => String::new(),
+         };
+ 
++        // A property-list entry (queue/setPlayList, or play([#member: m,
++        // #startTime: t])) carries its own timing and loops, played by the
++        // audio node. A bare member keeps the channel's loop count
++        // (puppetSound's loop flag: 0 loops forever, otherwise once, with
++        // any further repeats done by start_next_segment as before).
++        {
++            let mut this = self_rc.borrow_mut();
++            if let Datum::PropList(..) = datum {
++                let get = |s: BuiltInSymbol| Self::get_proplist_prop(player, datum, Symbol::builtin(s));
++                let loop_count = match entry_loop_count(get(BuiltInSymbol::LoopCount).as_ref()) {
++                    Some(n) => n,
++                    None => {
++                        warn!("sound channel {}: negative #loopCount; not playing the entry", channel_num + 1);
++                        this.status = SoundStatus::Idle;
++                        return;
++                    }
++                };
++                this.timing = SegmentTiming {
++                    start_ms: entry_time_ms(get(BuiltInSymbol::StartTime).as_ref()),
++                    end_ms: entry_time_ms(get(BuiltInSymbol::EndTime).as_ref()),
++                    loop_count,
++                    loop_start_ms: entry_time_ms(get(BuiltInSymbol::LoopStartTime).as_ref()),
++                    loop_end_ms: entry_time_ms(get(BuiltInSymbol::LoopEndTime).as_ref()),
++                };
++                this.native_loops = true;
++                this.loop_count = loop_count;
++                this.loops_remaining = loop_count;
++            } else {
++                this.timing = SegmentTiming {
++                    loop_count: if this.loop_count == 0 { 0 } else { 1 },
++                    ..SegmentTiming::default()
++                };
++                this.native_loops = false;
++            }
++            this.start_time = this.timing.start_ms.unwrap_or(0.0);
++            this.end_time = this.timing.end_ms.unwrap_or(0.0);
++            this.loop_start_time = this.timing.loop_start_ms.unwrap_or(0.0);
++            this.loop_end_time = this.timing.loop_end_ms.unwrap_or(0.0);
++            this.plan = None;
++        }
++
+         if let Some(mut sound_member) = Self::resolve_sound_member(player, &datum) {
+             // A linked member without data: use the cached file if it is
+             // there, otherwise wait for it (busy, like Director loading a
+@@ -2206,7 +2428,12 @@ impl SoundChannel {
+                     }
+                 };
+                 source.set_buffer(Some(&resampled_buffer));
+-                source.set_loop(loop_count == 0); 
++                let buffer_secs = resampled_buffer.duration();
++                let plan = PlaybackPlan::new(&ch.timing, buffer_secs, buffer_secs).unwrap_or_else(|e| {
++                    warn!("sound channel {}: {}; playing once", channel_num + 1, e);
++                    PlaybackPlan::new(&SegmentTiming::default(), buffer_secs, buffer_secs).unwrap()
++                });
++                ch.plan = Some(plan);
+ 
+                 // Create gain node
+                 let gain = match ch.audio_context().create_gain() {
+@@ -2232,6 +2459,8 @@ impl SoundChannel {
+                 let _ = source.connect_with_audio_node(&pan);
+                 let _ = pan.connect_with_audio_node(&gain);
+                 let _ = gain.connect_with_audio_node(&ch.audio_context().destination());
++                let pan_input: web_sys::AudioNode = pan.clone().unchecked_into();
++                let pcm_ctx = ch.audio_context.clone();
+ 
+                 // Store state BEFORE setting up callback (we need ch dropped)
+                 ch.source_node = Some(Rc::new(source.clone()));
+@@ -2312,11 +2541,22 @@ impl SoundChannel {
+                     ch.start_next_segment();
+                 });
+ 
+-                let _ = source.add_event_listener_with_callback("ended", closure.as_ref().unchecked_ref());
++                // Start playback (ONLY ONCE), as the entry's plan says. The
++                // segment ends when its last node does.
++                let tail = match pcm_ctx.as_ref() {
++                    Some(ctx) => match Self::start_with_plan(ctx, &source, &resampled_buffer, &pan_input, &plan) {
++                        Ok(t) => t,
++                        Err(e) => {
++                            error!("❌ Channel {} failed to start source: {:?}", channel_num, e);
++                            None
++                        }
++                    },
++                    None => None,
++                };
++                let last = tail.as_ref().unwrap_or(&source);
++                let _ = last.add_event_listener_with_callback("ended", closure.as_ref().unchecked_ref());
+                 closure.forget();
+-
+-                // Start playback (ONLY ONCE)
+-                let _ = source.start();
++                self_rc_clone.borrow_mut().tail_node = tail.map(Rc::new);
+ 
+                 debug!(
+                         "✅ Channel {} started playback: {} samples @ {} Hz",
+@@ -2336,6 +2576,47 @@ impl SoundChannel {
+         }
+     }
+ 
++    /// Start `source` (already holding `buffer` and connected to `first_node`)
++    /// as `plan` says: its loop region, start offset and duration. A finite
++    /// loop with sound after the loop region gets a second node, scheduled to
++    /// start exactly when the first stops; it is returned so the caller can
++    /// listen for its `ended` and stop it. A plain plan is a plain `start()`.
++    fn start_with_plan(
++        ctx: &AudioContext,
++        source: &AudioBufferSourceNode,
++        buffer: &AudioBuffer,
++        first_node: &web_sys::AudioNode,
++        plan: &PlaybackPlan,
++    ) -> Result<Option<AudioBufferSourceNode>, JsValue> {
++        match plan.loop_region {
++            Some((ls, le)) => {
++                source.set_loop(true);
++                // Both ends explicitly: loopEnd 0 with loopStart > 0 is no
++                // region at all and would loop the whole buffer.
++                source.set_loop_start(ls);
++                source.set_loop_end(le);
++            }
++            None => source.set_loop(false),
++        }
++        if plan.is_plain() {
++            source.start()?;
++            return Ok(None);
++        }
++        let t0 = ctx.current_time();
++        match plan.head_duration {
++            Some(d) => source.start_with_when_and_grain_offset_and_grain_duration(t0, plan.offset, d)?,
++            None => source.start_with_when_and_grain_offset(t0, plan.offset)?,
++        }
++        if let (Some((offset, duration)), Some(head)) = (plan.tail, plan.head_duration) {
++            let tail = ctx.create_buffer_source()?;
++            tail.set_buffer(Some(buffer));
++            tail.connect_with_audio_node(first_node)?;
++            tail.start_with_when_and_grain_offset_and_grain_duration(t0 + head, offset, duration)?;
++            return Ok(Some(tail));
++        }
++        Ok(None)
++    }
++
+     /// Helper: resample an AudioBuffer to `target_rate` using OfflineAudioContext.
+     /// Returns the rendered AudioBuffer at the new sample rate.
+     async fn resample_audio_buffer(
+@@ -2556,7 +2837,7 @@ impl SoundChannel {
+         debug!("🔊 Setting gain to {} (volume: {})", volume / 255.0, volume);
+ 
+         // Create pan node if available
+-        if let Ok(pan_node) = ctx.create_stereo_panner() {
++        let first_node: web_sys::AudioNode = if let Ok(pan_node) = ctx.create_stereo_panner() {
+             let pan_value = {
+                 let ch = self_rc.borrow();
+                 ch.pan
+@@ -2564,9 +2845,11 @@ impl SoundChannel {
+             pan_node.pan().set_value((pan_value / 100.0) as f32);
+             let _ = source.connect_with_audio_node(&pan_node);
+             let _ = pan_node.connect_with_audio_node(&gain);
++            pan_node.unchecked_into()
+         } else {
+             let _ = source.connect_with_audio_node(&gain);
+-        }
++            gain.clone().unchecked_into()
++        };
+ 
+         let _ = gain.connect_with_audio_node(&ctx.destination());
+ 
+@@ -2585,9 +2868,9 @@ impl SoundChannel {
+         // Set up ended callback with proper lifetime management
+         let self_rc_clone = self_rc.clone();
+ 
+-        let loop_count = {
++        let timing = {
+             let ch = self_rc_clone.borrow();
+-            ch.loop_count
++            ch.timing
+         };
+ 
+         // Shockwave Audio (SWA) sounds are MP3 internally, but the Director snd
+@@ -2629,16 +2912,14 @@ impl SoundChannel {
+             None
+         };
+ 
+-        if loop_count == 0 {
+-            source.set_loop(true);
+-            // Loop the trimmed region, not the padded tail.
+-            if let Some(d) = trim_dur {
+-                source.set_loop_end(d);
+-            }
+-            debug!("🔁 Enabled native WebAudio looping (loop_count=0)");
+-        } else {
+-            source.set_loop(false);
+-        }
++        // The entry's plan over the trimmed length: a one-shot stops at the
++        // declared length and a loop loops the trimmed region, not the
++        // padded tail.
++        let sound_secs = trim_dur.unwrap_or(buffer_dur);
++        let plan = PlaybackPlan::new(&timing, sound_secs, buffer_dur).unwrap_or_else(|e| {
++            warn!("sound channel {}: {}; playing once", channel_num + 1, e);
++            PlaybackPlan::new(&SegmentTiming::default(), sound_secs, buffer_dur).unwrap()
++        });
+ 
+         // Generation guard — see the PCM-resample path for full rationale.
+         // tl;dr: `stop_playback_nodes()` triggers an async `ended` event
+@@ -2674,25 +2955,18 @@ impl SoundChannel {
+             ch.start_next_segment();
+         });
+ 
+-        let _ = source.add_event_listener_with_callback("ended", closure.as_ref().unchecked_ref());
++        // Start playback as planned; the segment ends when its last node does.
++        let tail = Self::start_with_plan(&ctx, &source, &final_buffer, &first_node, &plan)?;
++        let last = tail.as_ref().unwrap_or(&source);
++        let _ = last.add_event_listener_with_callback("ended", closure.as_ref().unchecked_ref());
+         closure.forget();
+-
+-        // Start playback. For a one-shot SWA/MP3 with a declared length, play
+-        // only that grain duration so the padded MP3 tail is never heard; for a
+-        // looping one the loopEnd above already bounds it, so start normally.
+-        match trim_dur {
+-            Some(d) if loop_count != 0 => {
+-                source.start_with_when_and_grain_offset_and_grain_duration(0.0, 0.0, d)?;
+-            }
+-            _ => {
+-                source.start()?;
+-            }
+-        }
+         debug!("▶️ MP3 source.start() called");
+ 
+         // Store nodes in channel state AFTER starting (only once!)
+         let (anchor_channel_num, anchor_ctx_time) = {
+             let mut ch = self_rc.borrow_mut();
++            ch.plan = Some(plan);
++            ch.tail_node = tail.map(Rc::new);
+             ch.source_node = Some(Rc::new(source));
+             ch.gain_node = Some(Rc::new(gain));
+             ch.status = SoundStatus::Playing;
+@@ -2810,10 +3084,13 @@ impl SoundChannel {
+         None
+     }
+ 
++    /// playNext(): interrupt the current sound, loops and all, and play the
++    /// next queued one (or stop when there is none).
+     pub fn play_next(&mut self) {
+         debug!("SoundChannel({:?}) -> playNext", self.channel_num);
+-
+-        self.start_next_segment();
++        self.stop_playback_nodes();
++        let action = self.next_action(true);
++        self.run_next_action(action);
+     }
+ 
+     pub fn stop(&mut self) {
+@@ -2834,8 +3111,13 @@ impl SoundChannel {
+             let _ = source.disconnect();
+             debug!("🛑 Stopped previous sound");
+         }
++        if let Some(tail) = self.tail_node.take() {
++            let _ = tail.stop_with_when(0.0);
++            let _ = tail.disconnect();
++        }
+ 
+         self.source_node = None;
++        self.plan = None;
+     }
+ 
+     pub fn pause(&mut self) {
+@@ -3706,34 +3988,19 @@ impl SoundChannel {
+             return;
+         }
+ 
+-        let loop_count = if let Some(Datum::Int(count)) =
+-            SoundChannel::get_proplist_prop(player, &datum, Symbol::builtin(BuiltInSymbol::LoopCount))
+-        {
+-            count
+-        } else {
+-            1
+-        };
+-
+-        // `#startTime` seeks into the queued audio in milliseconds.
+-        // Director's Fugue No.4 movie uses it heavily — every Commence call
+-        // queues [#member: m, #startTime: line[4][cm]] so the audio starts
+-        // exactly at the time of cue #cm. Without honouring this, playback
+-        // restarts at 0ms after every user click, re-firing the whole cue
+-        // list from the top. Accept Int or Float (Director is lax here).
+-        let start_time_ms = match SoundChannel::get_proplist_prop(player, &datum, Symbol::from_str("startTime")) {
+-            Some(Datum::Int(v)) => v as f64,
+-            Some(Datum::Float(v)) => v,
+-            _ => 0.0,
++        // #loopCount: absent is 1, 0 loops forever, negative is invalid.
++        // The entry's #startTime/#endTime/loop times are read when it starts
++        // playing (start_sound); queueing a second entry must not change
++        // the timing of the one before it.
++        let loop_count = match entry_loop_count(
++            SoundChannel::get_proplist_prop(player, &datum, Symbol::builtin(BuiltInSymbol::LoopCount)).as_ref(),
++        ) {
++            Some(n) => n,
++            None => {
++                debug!("⚠️ queue(): negative loopCount — skipping entry");
++                return;
++            }
+         };
+-        self.start_time = start_time_ms.max(0.0);
+-
+-        if loop_count <= 0 {
+-            debug!(
+-                    "⚠️ queue(): invalid loopCount={} — skipping entry",
+-                    loop_count
+-                );
+-            return;
+-        }
+ 
+         debug!(
+                 "➕ queue() - Adding to channel {} | loop_count={} | current status: {:?}",
+@@ -3759,8 +4026,65 @@ impl SoundChannel {
+         // That's the job of play() or playNext()
+     }
+ 
++    /// Seconds the current sound has played, by the audio clock when there
++    /// is one, else by the frame clock.
++    pub fn playing_secs(&self) -> f64 {
++        match self.audio_context.as_ref() {
++            Some(ctx) => (ctx.current_time() - self.playback_start_context_time).max(0.0),
++            None => self.elapsed_time,
++        }
++    }
++
++    /// Position in the sound in milliseconds: the start offset plus the time
++    /// played, wrapped inside a loop region.
++    pub fn playhead_ms(&self) -> f64 {
++        let elapsed = self.playing_secs();
++        match self.plan {
++            Some(plan) => plan.position_secs(elapsed) * 1000.0,
++            None => self.start_time + elapsed * 1000.0,
++        }
++    }
++
++    /// breakLoop(): finish the current pass of the loop and play on to the
++    /// end of the entry (Director 8: "finish its current loop and then
++    /// continue on to play the rest of the sound").
+     pub fn break_loop(&mut self) {
+         self.loops_remaining = 0;
++        let plan = match self.plan {
++            Some(p) if p.loop_region.is_some() => p,
++            _ => return,
++        };
++        if plan.tail.is_some() {
++            // The finite loop's second node is already scheduled; it plays
++            // the rest after the remaining passes.
++            debug!("breakLoop on a finite loop with a scheduled tail: the remaining passes still play");
++            return;
++        }
++        let played = self.playing_secs();
++        let pos = plan.position_secs(played);
++        let remaining = (plan.end - pos).max(0.0);
++        if let Some(ref source) = self.source_node {
++            // Without loop the node plays on from where it is; stop it at
++            // the entry's end if that is before the end of the buffer.
++            source.set_loop(false);
++            if let Some(ctx) = self.audio_context.as_ref() {
++                let buffer_end = source.buffer().map_or(plan.end, |b| b.duration());
++                if plan.end < buffer_end - 0.001 {
++                    let _ = source.stop_with_when(ctx.current_time() + remaining);
++                }
++            }
++        }
++        // From here on the playhead runs straight from `pos` to the end. The
++        // plan keeps counting from the sound's start (elapsedTime and
++        // soundBusy use that clock), so its offset is `pos - played`.
++        self.plan = Some(PlaybackPlan {
++            offset: pos - played,
++            end: plan.end,
++            loop_region: None,
++            loop_count: 1,
++            head_duration: Some(played + remaining),
++            tail: None,
++        });
+     }
+ 
+     pub fn set_playlist(&mut self, list: Vec<DatumRef>, player: &DirPlayer) {
+@@ -3777,12 +4101,11 @@ impl SoundChannel {
+             let datum = player.get_datum(&datum_ref);
+ 
+             if let Some(member_datum) = SoundChannel::get_proplist_prop(player, datum, Symbol::builtin(BuiltInSymbol::Member)) {
+-                let loop_count = if let Some(Datum::Int(count)) =
+-                    SoundChannel::get_proplist_prop(player, datum, Symbol::builtin(BuiltInSymbol::LoopCount))
+-                {
+-                    count
+-                } else {
+-                    1
++                let loop_count = match entry_loop_count(
++                    SoundChannel::get_proplist_prop(player, datum, Symbol::builtin(BuiltInSymbol::LoopCount)).as_ref(),
++                ) {
++                    Some(n) => n,
++                    None => continue,
+                 };
+ 
+                 self.playlist_segments.push(SoundSegment {
+@@ -3907,11 +4230,7 @@ impl SoundChannel {
+         // is a no-op for sounds without cue points.
+         if let Some(member) = self.sound_member.as_ref() {
+             if self.next_cue_index < member.cue_point_times.len() {
+-                let playhead_ms = if let Some(ctx) = self.audio_context.as_ref() {
+-                    self.start_time + (ctx.current_time() - self.playback_start_context_time) * 1000.0
+-                } else {
+-                    self.start_time + self.elapsed_time * 1000.0
+-                };
++                let playhead_ms = self.playhead_ms();
+                 while self.next_cue_index < member.cue_point_times.len()
+                     && (member.cue_point_times[self.next_cue_index] as f64) <= playhead_ms
+                 {
+@@ -3968,6 +4287,10 @@ impl SoundChannel {
+             let _ = source.stop_with_when(0.0);
+             let _ = source.disconnect();
+         }
++        if let Some(tail) = self.tail_node.take() {
++            let _ = tail.stop_with_when(0.0);
++            let _ = tail.disconnect();
++        }
+         if let Some(gain) = self.gain_node.take() {
+             let _ = gain.disconnect();
+         }
+@@ -4380,101 +4703,57 @@ impl SoundChannel {
+                 "🔄 start_next_segment called for channel {}",
+                 self.channel_num
+             );
++        let action = self.next_action(false);
++        self.run_next_action(action);
++    }
+ 
++    /// Decide what plays after the current sound, updating the playlist.
++    /// `force_advance` (playNext) skips any remaining loops of the current
++    /// entry. An entry whose loops the audio node plays (`native_loops`) is
++    /// finished when its node ends; only bare members (puppetSound) are
++    /// replayed here.
++    pub(crate) fn next_action(&mut self, force_advance: bool) -> NextAction {
+         // Check for queued members first
+-        let queued_ref = self.queued_members.first().cloned();
+-        if let Some(queued_ref) = queued_ref {
+-            self.queued_members.remove(0); // Remove from queue
++        if !self.queued_members.is_empty() {
++            let queued_ref = self.queued_members.remove(0);
+             debug!(
+                     "▶️ Playing queued member from start_next_segment ({} remaining in queue)",
+                     self.queued_members.len()
+                 );
+-            let channel_num = self.channel_num;
+-            
+-            crate::player::spawn_player_local(async move {
+-                if let Some(player) = unsafe { crate::PLAYER_OPT.as_mut() } {
+-                    if let Some(channel_rc) = player.sound_manager.get_channel(channel_num as usize) {
+-                        SoundChannel::play_file(channel_rc, queued_ref);
+-                    }
+-                }
+-            });
+-            return;
++            return NextAction::Play(queued_ref);
+         }
+ 
++        let may_loop = !force_advance && !self.native_loops;
++
+         // Handle direct playback looping (non-playlist sounds)
+         if self.current_segment_index.is_none() {
+             debug!(
+                     "🔁 Direct playback: loop_count={}, loops_remaining={}",
+                     self.loop_count, self.loops_remaining
+                 );
+-
+-            // Check if we should loop
+-            if self.loop_count == 0 {
+-                // Loop forever
++            if may_loop && self.loop_count == 0 {
+                 debug!("♾️ Looping forever (loop_count=0)");
+-                
+                 if let Some(ref member_ref) = self.member {
+-                    let member_ref_clone = member_ref.clone();
+-                    let channel_num = self.channel_num;
+-                    
+-                    crate::player::spawn_player_local(async move {
+-                        if let Some(player) = unsafe { crate::PLAYER_OPT.as_mut() } {
+-                            if let Some(channel_rc) = player.sound_manager.get_channel(channel_num as usize) {
+-                                SoundChannel::play_file(channel_rc, member_ref_clone);
+-                            }
+-                        }
+-                    });
+-                    return;
++                    return NextAction::Play(member_ref.clone());
+                 }
+-            } else if self.loops_remaining > 1 {
+-                // Still have loops remaining
++            } else if may_loop && self.loops_remaining > 1 {
+                 self.loops_remaining -= 1;
+-                debug!(
+-                        "🔁 Looping: {} loops remaining",
+-                        self.loops_remaining
+-                    );
+-                
++                debug!("🔁 Looping: {} loops remaining", self.loops_remaining);
+                 if let Some(ref member_ref) = self.member {
+-                    let member_ref_clone = member_ref.clone();
+-                    let channel_num = self.channel_num;
+-                    
+-                    crate::player::spawn_player_local(async move {
+-                        if let Some(player) = unsafe { crate::PLAYER_OPT.as_mut() } {
+-                            if let Some(channel_rc) = player.sound_manager.get_channel(channel_num as usize) {
+-                                SoundChannel::play_file(channel_rc, member_ref_clone);
+-                            }
+-                        }
+-                    });
+-                    return;
++                    return NextAction::Play(member_ref.clone());
+                 }
+             }
+-            
++
+             // No more loops - check if there's a playlist to start
+             if !self.playlist_segments.is_empty() {
+                 debug!("🎵 Found {} queued sounds", self.playlist_segments.len());
+                 self.current_segment_index = Some(0);
+-
+-                // Try gapless replay from cached buffer first
+-                if !self.replay_cached_buffer() {
+-                    let member_ref = self.playlist_segments[0].member_ref.clone();
+-                    let channel_num = self.channel_num;
+-                    crate::player::spawn_player_local(async move {
+-                        if let Some(player) = unsafe { crate::PLAYER_OPT.as_mut() } {
+-                            if let Some(channel_rc) =
+-                                player.sound_manager.get_channel(channel_num as usize)
+-                            {
+-                                SoundChannel::play_file(channel_rc, member_ref);
+-                            }
+-                        }
+-                    });
+-                }
+-                return;
++                return NextAction::PlayFromPlaylist(self.playlist_segments[0].member_ref.clone());
+             }
+-            
+-            // No loops left and no playlist - stop
++
+             debug!("⏸️ Playback complete, no loops left");
+             self.status = SoundStatus::Idle;
+-            return;
++            return NextAction::Idle;
+         }
+ 
+         // Handle playlist-based looping (existing logic)
+@@ -4484,7 +4763,7 @@ impl SoundChannel {
+             warn!("⚠️ Current index out of bounds");
+             self.current_segment_index = None;
+             self.status = SoundStatus::Idle;
+-            return;
++            return NextAction::Idle;
+         }
+ 
+         let segment = &mut self.playlist_segments[index];
+@@ -4494,31 +4773,12 @@ impl SoundChannel {
+                 index, segment.loops_remaining, segment.loop_count
+             );
+ 
+-        // Loop logic - if loop_count is 0, loop forever
+-        if segment.loop_count == 0 || segment.loops_remaining > 1 {
++        if may_loop && (segment.loop_count == 0 || segment.loops_remaining > 1) {
+             if segment.loop_count != 0 {
+                 segment.loops_remaining -= 1;
+             }
+-            // Clone member_ref before releasing the borrow on segment
+-            let member_ref = segment.member_ref.clone();
+             debug!("🔁 Looping segment {}", index);
+-
+-            // Try gapless replay from cached buffer first
+-            if self.replay_cached_buffer() {
+-                return;
+-            }
+-
+-            // Fall back to full decode path
+-            let channel_num = self.channel_num;
+-            crate::player::spawn_player_local(async move {
+-                if let Some(player) = unsafe { crate::PLAYER_OPT.as_mut() } {
+-                    if let Some(channel_rc) = player.sound_manager.get_channel(channel_num as usize)
+-                    {
+-                        SoundChannel::play_file(channel_rc, member_ref);
+-                    }
+-                }
+-            });
+-            return;
++            return NextAction::PlayFromPlaylist(segment.member_ref.clone());
+         }
+ 
+         // Segment finished - REMOVE IT
+@@ -4528,34 +4788,41 @@ impl SoundChannel {
+ 
+         debug!("📊 {} items remaining", self.playlist_segments.len());
+ 
+-        // Play next segment if available
+         if index < self.playlist_segments.len() {
+             self.current_segment_index = Some(index);
+             self.playlist_segments[index].loops_remaining = self.playlist_segments[index].loop_count;
+-            let member_ref = self.playlist_segments[index].member_ref.clone();
+-
+             debug!("⏭️ Playing next segment at index {}", index);
+-
+-            // Try gapless replay from cached buffer first
+-            if !self.replay_cached_buffer() {
+-                // Fall back to full decode path
+-                let channel_num = self.channel_num;
+-                crate::player::spawn_player_local(async move {
+-                    if let Some(player) = unsafe { crate::PLAYER_OPT.as_mut() } {
+-                        if let Some(channel_rc) = player.sound_manager.get_channel(channel_num as usize)
+-                        {
+-                            SoundChannel::play_file(channel_rc, member_ref);
+-                        }
+-                    }
+-                });
+-            }
++            NextAction::PlayFromPlaylist(self.playlist_segments[index].member_ref.clone())
+         } else {
+             debug!("⏸️ Playlist empty, stopped");
+             self.current_segment_index = None;
+             self.status = SoundStatus::Idle;
++            NextAction::Idle
+         }
+     }
+ 
++    fn run_next_action(&mut self, action: NextAction) {
++        let member_ref = match action {
++            NextAction::Idle => return,
++            NextAction::Play(r) => r,
++            NextAction::PlayFromPlaylist(r) => {
++                // Try gapless replay from cached buffer first
++                if self.replay_cached_buffer() {
++                    return;
++                }
++                r
++            }
++        };
++        let channel_num = self.channel_num;
++        crate::player::spawn_player_local(async move {
++            if let Some(player) = unsafe { crate::PLAYER_OPT.as_mut() } {
++                if let Some(channel_rc) = player.sound_manager.get_channel(channel_num as usize) {
++                    SoundChannel::play_file(channel_rc, member_ref);
++                }
++            }
++        });
++    }
++
+     /// Fast path for gapless playlist playback: reuse the already-decoded AudioBuffer
+     /// to create a new source node immediately, without going through the full
+     /// decode/resample pipeline. Returns true if successful.
+@@ -4764,3 +5031,225 @@ mod fade_tests {
+         assert!((ch.fade_duration - 0.25).abs() < 1e-9);
+     }
+ }
++
++#[cfg(test)]
++mod plan_tests {
++    use super::{entry_loop_count, entry_time_ms, PlaybackPlan, SegmentTiming};
++    use crate::director::lingo::datum::Datum;
++
++    fn close(a: f64, b: f64) -> bool {
++        (a - b).abs() < 1e-9
++    }
++
++    fn timing(start: Option<f64>, end: Option<f64>, count: i32, ls: Option<f64>, le: Option<f64>) -> SegmentTiming {
++        SegmentTiming { start_ms: start, end_ms: end, loop_count: count, loop_start_ms: ls, loop_end_ms: le }
++    }
++
++    #[test]
++    fn no_properties_is_a_plain_start() {
++        let p = PlaybackPlan::new(&SegmentTiming::default(), 10.0, 10.0).unwrap();
++        assert!(p.is_plain(), "{:?}", p);
++        assert_eq!(p.total_secs(), Some(10.0));
++    }
++
++    #[test]
++    fn start_time_only_is_an_offset() {
++        let p = PlaybackPlan::new(&timing(Some(2500.0), None, 1, None, None), 10.0, 10.0).unwrap();
++        assert!(close(p.offset, 2.5));
++        assert_eq!(p.loop_region, None);
++        assert_eq!(p.head_duration, None);
++        assert!(!p.is_plain());
++        assert!(close(p.position_secs(1.0), 3.5));
++        assert!(close(p.total_secs().unwrap(), 7.5));
++    }
++
++    #[test]
++    fn loop_count_zero_without_loop_points_loops_the_played_range_forever() {
++        let p = PlaybackPlan::new(&timing(Some(0.0), None, 0, None, None), 10.0, 10.0).unwrap();
++        assert_eq!(p.loop_region, Some((0.0, 10.0)));
++        assert_eq!(p.loop_count, 0);
++        assert_eq!(p.head_duration, None);
++        assert_eq!(p.total_secs(), None);
++        assert!(close(p.position_secs(23.0), 3.0));
++    }
++
++    #[test]
++    fn loop_count_zero_with_only_a_loop_start_loops_to_the_end() {
++        // Papillon's music: [#startTime: 0, #loopCount: 0, #loopStartTime: 4000]
++        let p = PlaybackPlan::new(&timing(Some(0.0), None, 0, Some(4000.0), None), 10.0, 10.0).unwrap();
++        assert_eq!(p.loop_region, Some((4.0, 10.0)));
++        assert!(close(p.offset, 0.0));
++        assert_eq!(p.total_secs(), None);
++        assert!(close(p.position_secs(3.0), 3.0));
++        assert!(close(p.position_secs(12.0), 6.0), "10 s then 2 s into the 4..10 loop");
++    }
++
++    #[test]
++    fn loop_count_zero_with_a_loop_region() {
++        // Papillon's voice: loop 2000..5000 forever
++        let p = PlaybackPlan::new(&timing(Some(0.0), None, 0, Some(2000.0), Some(5000.0)), 10.0, 10.0).unwrap();
++        assert_eq!(p.loop_region, Some((2.0, 5.0)));
++        assert_eq!(p.head_duration, None);
++        assert_eq!(p.tail, None);
++        assert!(close(p.position_secs(4.0), 4.0));
++        assert!(close(p.position_secs(6.0), 3.0));
++        assert!(close(p.position_secs(9.5), 3.5));
++    }
++
++    #[test]
++    fn loop_count_two_with_a_region_then_plays_the_rest() {
++        // Director 8: plays 0..0.721, the loop 0.721..1.221 N times, then the rest.
++        let p = PlaybackPlan::new(&timing(None, None, 2, Some(721.0), Some(1221.0)), 3.0, 3.0).unwrap();
++        assert_eq!(p.loop_region, Some((0.721, 1.221)));
++        assert!(close(p.head_duration.unwrap(), 1.221 + 0.5));
++        let (toff, tdur) = p.tail.unwrap();
++        assert!(close(toff, 1.221) && close(tdur, 3.0 - 1.221));
++        assert!(close(p.total_secs().unwrap(), 3.0 + 0.5));
++        assert!(close(p.position_secs(1.5), 0.721 + (1.5 - 1.221)), "second pass");
++        assert!(close(p.position_secs(2.0), 1.221 + (2.0 - 1.721)), "in the tail");
++    }
++
++    #[test]
++    fn loop_count_two_without_loop_points_repeats_the_whole_range() {
++        let p = PlaybackPlan::new(&timing(None, None, 2, None, None), 4.0, 4.0).unwrap();
++        assert_eq!(p.loop_region, Some((0.0, 4.0)));
++        assert!(close(p.head_duration.unwrap(), 8.0));
++        assert_eq!(p.tail, None);
++        assert!(close(p.total_secs().unwrap(), 8.0));
++    }
++
++    #[test]
++    fn end_time_stops_early() {
++        let p = PlaybackPlan::new(&timing(Some(1000.0), Some(3000.0), 1, None, None), 10.0, 10.0).unwrap();
++        assert!(close(p.offset, 1.0));
++        assert!(close(p.head_duration.unwrap(), 2.0));
++        assert!(close(p.position_secs(5.0), 3.0), "never past endTime");
++        // with loops the region defaults to startTime..endTime
++        let p = PlaybackPlan::new(&timing(Some(1000.0), Some(3000.0), 0, None, None), 10.0, 10.0).unwrap();
++        assert_eq!(p.loop_region, Some((1.0, 3.0)));
++    }
++
++    #[test]
++    fn negative_loop_count_is_rejected() {
++        assert!(PlaybackPlan::new(&timing(None, None, -1, None, None), 10.0, 10.0).is_err());
++        assert_eq!(entry_loop_count(Some(&Datum::Int(-2))), None);
++        assert_eq!(entry_loop_count(Some(&Datum::Int(0))), Some(0));
++        assert_eq!(entry_loop_count(Some(&Datum::Int(3))), Some(3));
++        assert_eq!(entry_loop_count(None), Some(1));
++        assert_eq!(entry_loop_count(Some(&Datum::Void)), Some(1));
++    }
++
++    #[test]
++    fn loop_points_outside_the_sound_are_clamped() {
++        let p = PlaybackPlan::new(&timing(None, None, 0, Some(2000.0), Some(99000.0)), 10.0, 10.0).unwrap();
++        assert_eq!(p.loop_region, Some((2.0, 10.0)));
++        let p = PlaybackPlan::new(&timing(Some(50000.0), None, 1, None, None), 10.0, 10.0).unwrap();
++        assert!(close(p.offset, 10.0));
++        // an inverted region falls back to the played range
++        let p = PlaybackPlan::new(&timing(None, None, 0, Some(6000.0), Some(3000.0)), 10.0, 10.0).unwrap();
++        assert_eq!(p.loop_region, Some((0.0, 10.0)));
++    }
++
++    #[test]
++    fn a_start_past_the_loop_region_plays_once() {
++        let p = PlaybackPlan::new(&timing(Some(7000.0), None, 0, Some(2000.0), Some(5000.0)), 10.0, 10.0).unwrap();
++        assert_eq!(p.loop_region, None);
++        assert!(close(p.offset, 7.0));
++        assert!(close(p.total_secs().unwrap(), 3.0));
++    }
++
++    #[test]
++    fn negative_or_missing_times_are_absent() {
++        assert_eq!(entry_time_ms(Some(&Datum::Int(-1))), None);
++        assert_eq!(entry_time_ms(Some(&Datum::Void)), None);
++        assert_eq!(entry_time_ms(None), None);
++        assert_eq!(entry_time_ms(Some(&Datum::Float(1250.5))), Some(1250.5));
++        assert_eq!(entry_time_ms(Some(&Datum::Int(0))), Some(0.0));
++    }
++
++    #[test]
++    fn a_trimmed_mp3_keeps_its_old_parameters() {
++        // declared 0.088 s, decoded 0.34 s: play once with a duration...
++        let p = PlaybackPlan::new(&SegmentTiming::default(), 0.088, 0.34).unwrap();
++        assert!(close(p.offset, 0.0));
++        assert!(close(p.head_duration.unwrap(), 0.088));
++        // ...or loop 0..0.088 forever
++        let t = SegmentTiming { loop_count: 0, ..SegmentTiming::default() };
++        let p = PlaybackPlan::new(&t, 0.088, 0.34).unwrap();
++        assert_eq!(p.loop_region, Some((0.0, 0.088)));
++        assert_eq!(p.head_duration, None);
++    }
++}
++
++#[cfg(test)]
++mod advance_tests {
++    use super::{NextAction, SoundChannel, SoundSegment};
++    use crate::player::DatumRef;
++
++    fn channel_with(loop_counts: &[i32], native: bool) -> SoundChannel {
++        let mut ch = SoundChannel::new(0, None);
++        for &n in loop_counts {
++            ch.playlist_segments.push(SoundSegment { member_ref: DatumRef::Void, loop_count: n, loops_remaining: n });
++            ch.playlist.push(DatumRef::Void);
++        }
++        ch.current_segment_index = Some(0);
++        ch.native_loops = native;
++        ch
++    }
++
++    #[test]
++    fn play_next_leaves_a_loop_forever_entry() {
++        // Papillon: queue(loop forever), queue(rest); playNext() goes on to the rest.
++        let mut ch = channel_with(&[0, 1], true);
++        let a = ch.next_action(true);
++        assert!(matches!(a, NextAction::PlayFromPlaylist(_)), "{:?}", a);
++        assert_eq!(ch.playlist_segments.len(), 1);
++        assert_eq!(ch.current_segment_index, Some(0));
++    }
++
++    #[test]
++    fn an_entry_the_node_looped_is_finished_when_it_ends() {
++        // breakLoop() then the node ends: the entry must not be replayed.
++        let mut ch = channel_with(&[0], true);
++        assert!(matches!(ch.next_action(false), NextAction::Idle));
++        assert!(ch.playlist_segments.is_empty());
++        assert!(!ch.is_busy());
++    }
++
++    #[test]
++    fn play_next_on_the_last_entry_stops() {
++        let mut ch = channel_with(&[0], true);
++        assert!(matches!(ch.next_action(true), NextAction::Idle));
++        assert_eq!(ch.current_segment_index, None);
++    }
++
++    #[test]
++    fn a_bare_member_with_loop_count_zero_still_replays() {
++        // puppetSound of a looping member: unchanged.
++        let mut ch = SoundChannel::new(0, None);
++        ch.loop_count = 0;
++        ch.member = Some(DatumRef::Void);
++        ch.native_loops = false;
++        assert!(matches!(ch.next_action(false), NextAction::Play(_)));
++    }
++}
++
++#[cfg(test)]
++mod break_loop_tests {
++    use super::{PlaybackPlan, SegmentTiming, SoundChannel};
++
++    #[test]
++    fn break_loop_plays_on_to_the_end() {
++        let mut ch = SoundChannel::new(0, None);
++        let t = SegmentTiming { loop_count: 0, loop_start_ms: Some(2000.0), loop_end_ms: Some(5000.0), ..SegmentTiming::default() };
++        ch.plan = Some(PlaybackPlan::new(&t, 10.0, 10.0).unwrap());
++        ch.elapsed_time = 6.0; // 3 s into the second pass of 2..5
++        ch.break_loop();
++        let p = ch.plan.unwrap();
++        assert_eq!(p.loop_region, None);
++        assert!((ch.playhead_ms() - 3000.0).abs() < 1e-6, "{}", ch.playhead_ms());
++        assert!((p.total_secs().unwrap() - 13.0).abs() < 1e-9, "6 s played + 7 s to the end");
++        ch.elapsed_time = 8.0;
++        assert!((ch.playhead_ms() - 5000.0).abs() < 1e-6);
++    }
++}
+diff --git a/vm-rust/src/player/handlers/types.rs b/vm-rust/src/player/handlers/types.rs
+index ad5a8a0..724b786 100644
+--- a/vm-rust/src/player/handlers/types.rs
++++ b/vm-rust/src/player/handlers/types.rs
+@@ -2370,6 +2370,9 @@ impl TypeHandlers {
+             let ctx_time = channel.context_time();
+             let start_time = channel.playback_start_context_time;
+             let loop_count = channel.loop_count;
++            // A planned entry's own length (None: loops forever); its
++            // startTime/endTime/loops make it differ from the buffer's.
++            let planned_total = channel.plan.map(|p| p.total_secs());
+ 
+             // Check buffer duration for the Playing+source case
+             let buffer_duration = if status == SoundStatus::Playing {
+@@ -2401,7 +2404,12 @@ impl TypeHandlers {
+             if is_busy && status == SoundStatus::Playing {
+                 if let Some(duration) = buffer_duration {
+                     let elapsed = ctx_time - start_time;
+-                    if elapsed > duration && loop_count != 0 {
++                    let over = match planned_total {
++                        Some(Some(total)) => elapsed > total,
++                        Some(None) => false,
++                        None => elapsed > duration && loop_count != 0,
++                    };
++                    if over {
+                         debug!(
+                             "⏱️ soundBusy({}) forcing Idle: elapsed={:.3} > duration={:.3}",
+                             channel_num, elapsed, duration

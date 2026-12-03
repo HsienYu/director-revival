@@ -18,6 +18,7 @@
     busy = on;
     $("drop").classList.toggle("busy", on);
     $("choose").disabled = on;
+    $("choose-folder").disabled = on;
     var s = $("status");
     while (s.firstChild) { s.removeChild(s.firstChild); }
     if (on) {
@@ -37,7 +38,9 @@
     if (m.lingo === "off") { text += "; Lingo not restored"; }
     else if (m.lingo.indexOf("failed") === 0) { text += "; Lingo restoration failed"; }
     else { text += "; " + m.lingo + " Lingo scripts"; }
-    return el("li", m.failed || m.lingo.indexOf("failed") === 0 ? "bad" : null, text);
+    var li = el("li", m.failed || m.lingo.indexOf("failed") === 0 ? "bad" : null, text);
+    if (m.controls) { li.appendChild(el("div", "controls-line", "Controls: " + m.controls)); }
+    return li;
   }
 
   // one card per library entry, keyed by id
@@ -77,8 +80,17 @@
     view.movies.forEach(function (m) { list.appendChild(movieLine(m)); });
     card.appendChild(list);
     var actions = el("div", "actions");
+    if (view.play_url) {
+      // a project: the whole work from its start movie, as the projector did
+      var playAll = el("button", "btn primary", "Play");
+      playAll.type = "button";
+      playAll.addEventListener("click", function () {
+        invoke("open_player", { url: view.play_url, title: view.title }).catch(report);
+      });
+      actions.appendChild(playAll);
+    }
     view.movies.forEach(function (m) {
-      if (!m.play_url) { return; }
+      if (!m.play_url || view.play_url) { return; }
       var play = el("button", "btn primary", view.movies.length > 1 ? "Play " + m.label : "Play");
       play.type = "button";
       play.addEventListener("click", function () {
@@ -178,6 +190,10 @@
   $("choose").addEventListener("click", function () {
     if (busy) { return; }
     invoke("choose_file").then(function (p) { if (p) { run(p); } }, report);
+  });
+  $("choose-folder").addEventListener("click", function () {
+    if (busy) { return; }
+    invoke("choose_folder").then(function (p) { if (p) { run(p); } }, report);
   });
 
   var drop = $("drop");

@@ -112,7 +112,12 @@ fn export_never_overwrites_existing_files() {
 /// whose output was inspected visually: same pixels, same text, same WAV bytes.
 #[test]
 fn vigilance_export_matches_the_prototype_export() {
-    let Some(proto) = common::require_sample("vigilance-export/media") else {
+    // optional: the user removed this one-off prototype export (2026-12-03),
+    // so it is compared when present but never required
+    let Some(proto) = common::find_sample("vigilance-export/media", &common::sample_dirs()) else {
+        eprintln!(
+            "SKIP: optional sample \"vigilance-export/media\" (prototype export) not present"
+        );
         return;
     };
     let Some(data) = vigilance() else { return };

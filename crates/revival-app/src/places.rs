@@ -167,3 +167,71 @@ pub fn swap_in(root: &Path, old: &Path, new: &Path) -> std::io::Result<()> {
     }
     std::fs::remove_dir_all(&aside)
 }
+
+/// Largest links.json read.
+const MAX_LINKS_JSON: u64 = 4 * 1024 * 1024;
+
+/// The files a playable layout (`<export>/play/`) may serve: `links.json`,
+/// the movies it lists and the URLs of its links, each a regular file whose
+/// canonical path is inside `play` (no symlinks out, no folders, nothing
+/// unlisted). `links.json` is read back from disk, so it is not trusted.
+pub fn play_allowlist(play: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let root = play.canonicalize()?;
+    let file = root.join("links.json");
+    if std::fs::symlink_metadata(&file)?.len() > MAX_LINKS_JSON {
+        return Err(std::io::Error::other("links.json is too large"));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)
+        .map_err(|e| std::io::Error::other(format!("links.json: {e}")))?;
+    let mut rels: Vec<String> = vec!["links.json".into()];
+    if let Some(s) = v.get("start").and_then(|s| s.as_str()) {
+        rels.push(s.to_owned());
+    }
+    if let Some(list) = v.get("movies").and_then(|m| m.as_array()) {
+        rels.extend(list.iter().filter_map(|m| m.as_str().map(str::to_owned)));
+    }
+    if let Some(map) = v.get("links").and_then(|l| l.as_object()) {
+        rels.extend(
+            map.values()
+                .filter_map(|e| e.get("url").and_then(|u| u.as_str()).map(str::to_owned)),
+        );
+    }
+    let mut out = Vec::new();
+    for rel in rels {
+        let parts: Vec<&str> = rel.split('/').collect();
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['\\', '\0']))
+        {
+            continue;
+        }
+        let Ok(real) = root.join(&rel).canonicalize() else {
+            continue;
+        };
+        if real.starts_with(&root)
+            && std::fs::metadata(&real).is_ok_and(|m| m.is_file())
+            && !out.contains(&real)
+        {
+            out.push(real);
+        }
+    }
+    Ok(out)
+}
+
+/// The Content-Type for a file served from an export.
+pub fn content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("dir" | "dxr" | "dcr" | "cst" | "cxt" | "cct") => "application/x-director",
+        Some("json") => "application/json",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("wav") => "audio/wav",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        _ => "application/octet-stream",
+    }
+}

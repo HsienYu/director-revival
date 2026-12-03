@@ -45,10 +45,10 @@ pub struct Decompiler {
 }
 
 /// A work directory removed when dropped.
-struct WorkDir(PathBuf);
+pub(crate) struct WorkDir(pub(crate) PathBuf);
 
 impl WorkDir {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
@@ -91,18 +91,31 @@ fn ancestors(p: &Path) -> String {
 /// directory, no network, no other processes. Kernel parameters are
 /// readable (language runtimes query page sizes) except those that identify
 /// the machine, which could otherwise be written into a shared export.
-fn sandbox_profile(binary: &Path, work: &Path, shell_for_tests: bool) -> String {
+pub(crate) fn sandbox_profile(
+    binary: &Path,
+    work: &Path,
+    shell_for_tests: bool,
+    extra_read: &[PathBuf],
+) -> String {
     let (bin, work_s) = (sbpl_string(binary), sbpl_string(work));
-    let system: String = SYSTEM_READ
+    let mut system: String = SYSTEM_READ
         .iter()
         .map(|p| format!(" (subpath \"{p}\")"))
         .collect();
+    // read-only trees a tool needs besides the system, e.g. Homebrew's
+    // libraries for ffmpeg; their ancestors get metadata access below
+    let mut extra_meta = String::new();
+    for p in extra_read {
+        let _ =
+            std::fmt::Write::write_fmt(&mut system, format_args!(" (subpath {})", sbpl_string(p)));
+        extra_meta.push_str(&ancestors(p));
+    }
     let mut profile = format!(
         "(version 1)(deny default)\n\
          (allow process-exec (literal {bin}))\n\
          (allow file-read* (literal {bin}) (subpath {work_s}){system} (literal \"/\") \
          (literal \"/dev/null\") (literal \"/dev/urandom\"))\n\
-         (allow file-read-metadata (literal {bin}) (subpath {work_s}){system}{}{} (literal \"/dev/null\"))\n\
+         (allow file-read-metadata (literal {bin}) (subpath {work_s}){system}{}{}{extra_meta} (literal \"/dev/null\"))\n\
          (allow file-write* (subpath {work_s}) (literal \"/dev/null\"))\n\
          (allow sysctl-read)\
          (deny sysctl-read (sysctl-name \"kern.hostname\") (sysctl-name \"kern.bootsessionuuid\") \
@@ -143,6 +156,22 @@ fn trusted_owner(uid: u32) -> bool {
 /// that same user, is not writable by others unless sticky (like /tmp), and
 /// is group-writable only if owned by root (like /Applications).
 pub fn is_trusted_binary(path: &Path) -> bool {
+    trusted_binary(path, false)
+}
+
+/// macOS's `admin` group.
+#[cfg(unix)]
+const ADMIN_GID: u32 = 80;
+
+/// [`is_trusted_binary`], except that folders writable by the `admin`
+/// group also pass. Homebrew keeps its Cellar group-writable by admin; on a
+/// personal Mac that group is the machine's administrators. Used for tools
+/// installed with Homebrew (ffmpeg), not for ProjectorRays.
+pub fn is_trusted_homebrew_binary(path: &Path) -> bool {
+    trusted_binary(path, true)
+}
+
+fn trusted_binary(path: &Path, admin_group_ok: bool) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -163,11 +192,15 @@ pub fn is_trusted_binary(path: &Path) -> bool {
             let sticky = mode & 0o1000 != 0;
             trusted_owner(m.uid())
                 && (mode & 0o002 == 0 || sticky)
-                && (mode & 0o020 == 0 || m.uid() == 0 || sticky)
+                && (mode & 0o020 == 0
+                    || m.uid() == 0
+                    || sticky
+                    || (admin_group_ok && m.gid() == ADMIN_GID))
         })
     }
     #[cfg(not(unix))]
     {
+        let _ = admin_group_ok;
         path.is_file()
     }
 }
@@ -252,91 +285,23 @@ impl Decompiler {
         let name = safe_file_stem(&input.file_name().unwrap_or_default().to_string_lossy());
         let staged = inbox.join(name);
         std::fs::copy(input, &staged)?;
-        let mut cmd = if Path::new(SANDBOX_EXEC).is_file() {
-            let mut c = Command::new(SANDBOX_EXEC);
-            c.arg("-p")
-                .arg(sandbox_profile(&binary, &work.0, self.shell_for_tests))
-                .arg(&binary);
-            c
-        } else if std::env::var("REVIVAL_ALLOW_UNSANDBOXED").as_deref() == Ok("1") {
-            Command::new(&binary)
-        } else {
-            return Err(Error::Tool(
-                "sandbox-exec is unavailable; set REVIVAL_ALLOW_UNSANDBOXED=1 to run ProjectorRays without it".into(),
-            ));
-        };
-        cmd.arg("decompile")
-            .arg(&staged)
-            .arg("-o")
-            .arg(&out)
-            .arg("--dump-scripts");
-        cmd.current_dir(&work.0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Tool(format!("cannot start {}: {e}", binary.display())))?;
-        let drain = |r: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(mut r) = r {
-                    // keep at most the cap, then discard the rest so the child never blocks
-                    let _ = (&mut r).take(MAX_STREAM_BYTES).read_to_end(&mut buf);
-                    let _ = std::io::copy(&mut r, &mut std::io::sink());
-                }
-                buf
-            })
-        };
-        let out_thread = drain(
-            child
-                .stdout
-                .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        );
-        let err_thread = drain(
-            child
-                .stderr
-                .take()
-                .map(|s| Box::new(s) as Box<dyn Read + Send>),
-        );
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if start.elapsed() > self.timeout {
-                // kill the whole process group, including anything it spawned
-                let _ = Command::new("/bin/kill")
-                    .arg("-KILL")
-                    .arg(format!("-{}", child.id()))
-                    .status();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(Error::Tool(format!(
-                    "timed out after {:?} on {}",
-                    self.timeout,
-                    input.display()
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        let _stdout = out_thread.join().unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
-        if !status.success() {
-            let msg = stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("no message");
-            return Err(Error::Tool(format!(
-                "failed ({status}) on {}: {}",
-                input.display(),
-                for_terminal(msg, 300)
-            )));
-        }
+        let args: Vec<std::ffi::OsString> = vec![
+            "decompile".into(),
+            staged.into_os_string(),
+            "-o".into(),
+            out.clone().into_os_string(),
+            "--dump-scripts".into(),
+        ];
+        run_sandboxed(&Run {
+            binary: &binary,
+            args: &args,
+            work: &work.0,
+            extra_read: &[],
+            timeout: self.timeout,
+            shell_for_tests: self.shell_for_tests,
+            tool: "ProjectorRays",
+            input,
+        })?;
         let mut copy = Copy {
             written: Vec::new(),
             bytes: 0,
@@ -345,6 +310,116 @@ impl Decompiler {
         copy.tree(&out, dest)?;
         Ok(copy.written)
     }
+}
+
+/// One sandboxed run of a trusted tool.
+pub(crate) struct Run<'r> {
+    pub binary: &'r Path,
+    pub args: &'r [std::ffi::OsString],
+    /// The only writable place, and the working directory.
+    pub work: &'r Path,
+    pub extra_read: &'r [PathBuf],
+    pub timeout: Duration,
+    pub shell_for_tests: bool,
+    /// Name in messages ("ProjectorRays", "ffmpeg").
+    pub tool: &'r str,
+    /// The file being processed, for messages.
+    pub input: &'r Path,
+}
+
+/// Run `r.binary` under `sandbox-exec` with the deny-by-default profile, in
+/// its own process group, killed as a group on timeout, with stdout and
+/// stderr capped. Fails on a non-zero exit with the last line of stderr.
+pub(crate) fn run_sandboxed(r: &Run) -> Result<()> {
+    let binary = r.binary;
+    let mut cmd = if Path::new(SANDBOX_EXEC).is_file() {
+        let mut c = Command::new(SANDBOX_EXEC);
+        c.arg("-p")
+            .arg(sandbox_profile(
+                binary,
+                r.work,
+                r.shell_for_tests,
+                r.extra_read,
+            ))
+            .arg(binary);
+        c
+    } else if std::env::var("REVIVAL_ALLOW_UNSANDBOXED").as_deref() == Ok("1") {
+        Command::new(binary)
+    } else {
+        return Err(Error::Tool(format!(
+            "sandbox-exec is unavailable; set REVIVAL_ALLOW_UNSANDBOXED=1 to run {} without it",
+            r.tool
+        )));
+    };
+    cmd.args(r.args);
+    cmd.current_dir(r.work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Tool(format!("cannot start {}: {e}", binary.display())))?;
+    let drain = |rd: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut rd) = rd {
+                // keep at most the cap, then discard the rest so the child never blocks
+                let _ = (&mut rd).take(MAX_STREAM_BYTES).read_to_end(&mut buf);
+                let _ = std::io::copy(&mut rd, &mut std::io::sink());
+            }
+            buf
+        })
+    };
+    let out_thread = drain(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let err_thread = drain(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > r.timeout {
+            // kill the whole process group, including anything it spawned
+            let _ = Command::new("/bin/kill")
+                .arg("-KILL")
+                .arg(format!("-{}", child.id()))
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Tool(format!(
+                "timed out after {:?} on {}",
+                r.timeout,
+                r.input.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _stdout = out_thread.join().unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
+    if !status.success() {
+        let msg = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no message");
+        return Err(Error::Tool(format!(
+            "failed ({status}) on {}: {}",
+            r.input.display(),
+            for_terminal(msg, 300)
+        )));
+    }
+    Ok(())
 }
 
 /// Copy regular files out of the work directory within a budget, sanitising

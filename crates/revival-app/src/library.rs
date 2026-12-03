@@ -21,6 +21,9 @@ pub struct StoredMovie {
     pub failed: usize,
     pub lingo: String,
     pub error: Option<String>,
+    /// One-line summary of the mouse and keyboard controls, when known.
+    #[serde(default)]
+    pub controls: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +60,88 @@ pub fn fingerprint(data: &[u8], encoding: Option<&str>) -> String {
             .as_bytes(),
     );
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// [`fingerprint`] of a file's bytes, read in chunks (disc images can be
+/// hundreds of megabytes).
+pub fn fingerprint_file(path: &Path, encoding: Option<&str>) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    h.update([0u8]);
+    h.update(
+        encoding
+            .filter(|e| !e.is_empty() && *e != "auto")
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// [`fingerprint`] that also covers the linked files found with the input
+/// (relative path, size): the same projector next to a different `DATA`
+/// folder is a different entry. With no linked files it equals
+/// [`fingerprint`], so earlier library entries keep matching.
+pub fn fingerprint_with_links(
+    data: &[u8],
+    encoding: Option<&str>,
+    links: &[(String, u64)],
+) -> String {
+    if links.is_empty() {
+        return fingerprint(data, encoding);
+    }
+    let mut h = Sha256::new();
+    h.update(fingerprint(data, encoding).as_bytes());
+    for (rel, size) in links {
+        // length-prefixed, so a name cannot run into the size
+        h.update((rel.len() as u64).to_be_bytes());
+        h.update(rel.as_bytes());
+        h.update(size.to_be_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Fingerprint of a folder (or mounted disc) exported as a project: the
+/// content digest of each movie or projector it would export, plus the
+/// linked files found for them (relative path and size: those can be
+/// hundreds of megabytes of video).
+pub fn fingerprint_folder(root: &Path, encoding: Option<&str>) -> Result<String, String> {
+    let project = revival_core::project::scan(root).map_err(|e| e.to_string())?;
+    let linking = revival_core::pipeline::Linking {
+        root: Some(project.root.clone()),
+        video: None,
+    };
+    let mut list = Vec::new();
+    for item in project.chosen() {
+        let rel = item
+            .strip_prefix(&project.root)
+            .map_or_else(|_| item.display().to_string(), |r| r.display().to_string());
+        let (digest, size) = if item.is_dir() {
+            // an .app bundle: its projector executable is what counts
+            let data = revival_core::container::open(&item)
+                .map_err(|e| e.to_string())?
+                .data;
+            (fingerprint(&data, None), data.len() as u64)
+        } else {
+            (
+                fingerprint_file(&item, None).map_err(|e| e.to_string())?,
+                std::fs::metadata(&item).map_or(0, |m| m.len()),
+            )
+        };
+        list.push((format!("movie:{rel}:{digest}"), size));
+        list.extend(revival_core::pipeline::linked_files(&item, &linking));
+    }
+    list.sort();
+    list.dedup();
+    Ok(fingerprint_with_links(b"revival-folder", encoding, &list))
 }
 
 /// A name that is one plain path segment: no separators, not "." or "..".

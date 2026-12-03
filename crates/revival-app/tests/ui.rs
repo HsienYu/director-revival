@@ -6,6 +6,7 @@ fn the_app_page_never_parses_strings_as_html_or_code() {
         include_str!("../ui/app.js"),
         include_str!("../ui/player.js"),
         include_str!("../ui/player-start.js"),
+        include_str!("../ui/player-media.js"),
         include_str!("../site/player-site.js"),
     ] {
         for banned in [
@@ -48,6 +49,7 @@ fn the_app_interface_is_english_only() {
         ("player.html", include_str!("../ui/player.html")),
         ("player.js", include_str!("../ui/player.js")),
         ("player-start.js", include_str!("../ui/player-start.js")),
+        ("player-media.js", include_str!("../ui/player-media.js")),
         ("play.html (site)", include_str!("../site/play.html")),
         ("player-site.js", include_str!("../site/player-site.js")),
     ] {
@@ -94,6 +96,7 @@ fn page_scripts_have_no_raw_line_separators() {
         ("app.js", include_str!("../ui/app.js")),
         ("player.js", include_str!("../ui/player.js")),
         ("player-start.js", include_str!("../ui/player-start.js")),
+        ("player-media.js", include_str!("../ui/player-media.js")),
         ("player-site.js", include_str!("../site/player-site.js")),
     ] {
         assert!(

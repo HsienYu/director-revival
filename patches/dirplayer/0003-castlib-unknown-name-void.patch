@@ -1,0 +1,21 @@
+diff --git a/vm-rust/src/player/handlers/cast.rs b/vm-rust/src/player/handlers/cast.rs
+index f77080a..4d3f58b 100644
+--- a/vm-rust/src/player/handlers/cast.rs
++++ b/vm-rust/src/player/handlers/cast.rs
+@@ -11,7 +11,15 @@ impl CastHandlers {
+             let name_or_number = player.get_datum(&args[0]);
+             let cast = match name_or_number {
+                 Datum::Int(n) => Some(player.movie.cast_manager.get_cast(*n as u32)?),
+-                Datum::String(s) => player.movie.cast_manager.get_cast_by_name(&s),
++                // Director Revival: an unknown name gives VOID, not an error.
++                // Movies test for it: Le Papillon's keyDown handler does
++                //   if castLib("inters" & the key) <> VOID then gLangue = the key
++                // and shipped on CD, so the authoring player cannot have
++                // stopped on every other key. LibreShockwave returns VOID too.
++                Datum::String(s) => match player.movie.cast_manager.get_cast_by_name(&s) {
++                    Some(c) => Some(c),
++                    None => return Ok(player.alloc_datum(Datum::Void)),
++                },
+                 _ => return Err(ScriptError::new(format!("Invalid argument for castLib"))),
+             };
+ 

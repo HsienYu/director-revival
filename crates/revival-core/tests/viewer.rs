@@ -182,3 +182,53 @@ fn the_page_script_never_parses_strings_as_html_or_code() {
     let html = include_str!("../src/viewer/assets/index.html");
     assert!(!html.contains("<script>"), "no inline scripts");
 }
+
+#[test]
+fn linked_video_and_sound_get_a_preview() {
+    // exported linked media: WAV plays as audio, MP4 as video
+    let js = include_str!("../src/viewer/assets/viewer.js");
+    assert!(
+        js.contains("function isVideo(p)"),
+        "viewer.js knows video files"
+    );
+    assert!(
+        js.contains("el(\"video\""),
+        "viewer.js shows a video player"
+    );
+    assert!(js.contains("mp4"), "MP4 counts as video");
+}
+
+#[test]
+fn controls_reach_the_viewer_as_a_string_never_as_code() {
+    // controls.json is read back from the export folder: a tampered file must
+    // not become script in data.js
+    let out = tempdir("controls");
+    std::fs::write(
+        out.join("controls.json"),
+        "{\"summary\": \"keys F\"}); alert(\"pwned\"); ({\"x\": \"</script>\"",
+    )
+    .unwrap();
+    viewer::build(
+        &out,
+        "Controls",
+        &[MovieExport {
+            label: "m".into(),
+            dir: String::new(),
+            report: hostile_report(),
+        }],
+    )
+    .unwrap();
+    let data = std::fs::read_to_string(out.join("data.js")).unwrap();
+    assert!(
+        data.contains("\"controls\":\""),
+        "embedded as a JSON string"
+    );
+    // the quotes stay escaped, so the text cannot close the string and run
+    assert!(!data.contains("F\"}); alert(\"pwned"), "never as raw code");
+    assert!(data.contains("F\\\"}); alert(\\\"pwned"), "kept, escaped");
+    assert!(!data.contains("</script>"));
+    let js = include_str!("../src/viewer/assets/viewer.js");
+    assert!(js.contains("function renderControls("), "a Controls page");
+    assert!(js.contains("JSON.parse(m.controls)"), "parsed as data");
+    std::fs::remove_dir_all(&out).unwrap();
+}
