@@ -644,6 +644,18 @@ impl Source {
         }
     }
 
+    /// The folder this source is exported from as a project (the folder,
+    /// the mounted volume, or what the archive held); `None` for a file or
+    /// a disc with no readable volume.
+    pub fn project_root(&self) -> Option<&Path> {
+        match self {
+            Source::File(_) => None,
+            Source::Folder(root) => Some(root),
+            Source::Disc { mounted, .. } => mounted.best(),
+            Source::Archive { folder, .. } => Some(folder.path()),
+        }
+    }
+
     /// Export this source into `out_dir`: a file through [`export_input`],
     /// a folder, disc or archive through [`export_project`], named after
     /// the file the user gave.

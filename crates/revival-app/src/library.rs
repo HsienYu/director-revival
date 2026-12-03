@@ -45,6 +45,11 @@ pub struct Entry {
     /// The export has a viewer page (`index.html`).
     pub viewer: bool,
     pub movies: Vec<StoredMovie>,
+    /// [`content_key`] of the input: the same movies in another wrapper (the
+    /// projector alone, a folder or disc holding it, an archive of it) are
+    /// the same work. Absent in entries saved before it existed.
+    #[serde(default)]
+    pub content: Option<String>,
 }
 
 /// SHA-256 of the input's bytes and the text encoding ("auto" and none are
@@ -142,6 +147,41 @@ pub fn fingerprint_folder(root: &Path, encoding: Option<&str>) -> Result<String,
     list.sort();
     list.dedup();
     Ok(fingerprint_with_links(b"revival-folder", encoding, &list))
+}
+
+/// Key of what a source would export, whatever wraps it: the content
+/// digest of each movie or projector it exports (an `.app` bundle by its
+/// projector), sorted, with the encoding. Names and folders do not count,
+/// so a movie given alone and a folder, disc or archive holding only that
+/// movie have the same key.
+pub fn content_key(
+    source: &revival_core::pipeline::Source,
+    encoding: Option<&str>,
+) -> Result<String, String> {
+    let items = match source.project_root() {
+        Some(root) => revival_core::project::scan(root)
+            .map_err(|e| e.to_string())?
+            .chosen(),
+        None => match source {
+            revival_core::pipeline::Source::File(p) => vec![p.clone()],
+            _ => return Err("this source has no readable volume".into()),
+        },
+    };
+    let mut digests = Vec::new();
+    for item in &items {
+        digests.push(if item.is_dir() {
+            let data = revival_core::container::open(item)
+                .map_err(|e| e.to_string())?
+                .data;
+            fingerprint(&data, None)
+        } else {
+            fingerprint_file(item, None).map_err(|e| e.to_string())?
+        });
+    }
+    digests.sort();
+    digests.dedup();
+    let list: Vec<(String, u64)> = digests.into_iter().map(|d| (d, 0)).collect();
+    Ok(fingerprint_with_links(b"revival-content", encoding, &list))
 }
 
 /// A name that is one plain path segment: no separators, not "." or "..".
@@ -259,6 +299,27 @@ impl Library {
 
     pub fn find(&self, fingerprint: &str) -> Option<&Entry> {
         self.entries.iter().find(|e| e.fingerprint == fingerprint)
+    }
+
+    /// The entry whose input had this [`content_key`].
+    pub fn find_content(&self, key: &str) -> Option<&Entry> {
+        if key.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.content.as_deref() == Some(key))
+    }
+
+    /// The entry whose export folder holds `input` (after following links):
+    /// adding an export back to the library opens that entry.
+    pub fn owner_of(&self, input: &Path) -> Option<&Entry> {
+        let input = input.canonicalize().ok()?;
+        self.entries.iter().find(|e| {
+            e.out_dir
+                .canonicalize()
+                .is_ok_and(|out| input.starts_with(out))
+        })
     }
 
     pub fn by_id(&self, id: &str) -> Option<&Entry> {

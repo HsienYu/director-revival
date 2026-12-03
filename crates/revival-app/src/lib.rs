@@ -245,6 +245,7 @@ fn export_entry(
     final_dir: &std::path::Path,
     encoding: Option<&str>,
     fingerprint: String,
+    content: Option<String>,
 ) -> Result<Entry, String> {
     let decompiler = Decompiler::locate();
     let lingo_available = decompiler.is_some();
@@ -299,6 +300,7 @@ fn export_entry(
         lingo_available,
         viewer: summary.viewer.is_ok(),
         movies,
+        content,
     })
 }
 
@@ -432,18 +434,38 @@ fn run_export(
 ) -> Result<ExportView, String> {
     let input = PathBuf::from(path);
     let encoding = encoding_label(encoding)?;
-    let (source, fp) = open_and_fingerprint(&input, encoding.as_deref())?;
     let state = app.state::<LibraryState>();
-    // the same file with the same encoding: show the export it already has
-    let known = state
+    let root = export_root(app)?;
+    // an export of this app given back: open the entry it belongs to
+    let owner = state
         .lib
         .lock()
         .ok()
-        .and_then(|lib| lib.find(&fp).filter(|e| e.out_dir.is_dir()).cloned());
+        .and_then(|lib| lib.owner_of(&input).filter(|e| e.out_dir.is_dir()).cloned());
+    if let Some(entry) = owner {
+        return Ok(view_of(app, &entry, true));
+    }
+    if let (Ok(inside), Ok(exports)) = (input.canonicalize(), root.canonicalize())
+        && inside.starts_with(&exports)
+    {
+        return Err(
+            "this is in Director Revival's own export folder; add the original work instead".into(),
+        );
+    }
+    let (source, fp) = open_and_fingerprint(&input, encoding.as_deref())?;
+    let content = library::content_key(&source, encoding.as_deref()).ok();
+    // the same input, or the same movies in another wrapper (the projector
+    // alone, a folder, disc or archive holding it), with the same encoding:
+    // show the export it already has
+    let known = state.lib.lock().ok().and_then(|lib| {
+        lib.find(&fp)
+            .or_else(|| content.as_deref().and_then(|k| lib.find_content(k)))
+            .filter(|e| e.out_dir.is_dir())
+            .cloned()
+    });
     if let Some(entry) = known {
         return Ok(view_of(app, &entry, true));
     }
-    let root = export_root(app)?;
     // a folder keeps its whole name (no extension to drop)
     let title = if matches!(source, pipeline::Source::Folder(_)) {
         input.file_name()
@@ -454,7 +476,15 @@ fn run_export(
     .to_string_lossy()
     .into_owned();
     let out_dir = places::allocate_output(&root, &title).map_err(|e| e.to_string())?;
-    let entry = export_entry(&source, &input, &out_dir, &out_dir, encoding.as_deref(), fp)?;
+    let entry = export_entry(
+        &source,
+        &input,
+        &out_dir,
+        &out_dir,
+        encoding.as_deref(),
+        fp,
+        content,
+    )?;
     // a disc image is detached now
     drop(source);
     let view = view_of(app, &entry, false);
@@ -604,6 +634,7 @@ fn run_reexport(app: &tauri::AppHandle, id: &str) -> Result<ExportView, String> 
         ));
     }
     let (source, fp) = open_and_fingerprint(&old.source, old.encoding.as_deref())?;
+    let content = library::content_key(&source, old.encoding.as_deref()).ok();
     let root = export_root(app)?;
     let scratch = places::allocate_scratch(&root, &old.title).map_err(|e| e.to_string())?;
     let entry = match export_entry(
@@ -613,6 +644,7 @@ fn run_reexport(app: &tauri::AppHandle, id: &str) -> Result<ExportView, String> 
         &old.out_dir,
         old.encoding.as_deref(),
         fp,
+        content,
     ) {
         Ok(e) => e,
         Err(e) => {

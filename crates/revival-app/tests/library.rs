@@ -51,6 +51,7 @@ fn entry(out_dir: &Path, fp: &str) -> Entry {
             error: None,
             controls: None,
         }],
+        content: None,
     }
 }
 
@@ -281,4 +282,98 @@ fn entries_saved_before_controls_existed_still_load() {
     assert!(note.is_none(), "{note:?}");
     assert_eq!(lib.entries.len(), 1);
     assert_eq!(lib.entries[0].movies[0].controls, None);
+}
+
+fn movie(dir: &Path, name: &str, byte: u8) -> PathBuf {
+    let mut m = b"RIFX\0\0\0\0MV93".to_vec();
+    m.extend(std::iter::repeat_n(byte, 64));
+    let p = dir.join(name);
+    std::fs::write(&p, m).unwrap();
+    p
+}
+
+#[test]
+fn the_same_movie_in_another_wrapper_has_the_same_content_key() {
+    use revival_app::library::content_key;
+    use revival_core::pipeline::{Source, open_source};
+    // the movie given alone, and a folder (under another name) holding it
+    let a = tmp("cka");
+    let alone = movie(&a, "Work.dir", 7);
+    let b = tmp("ckb");
+    std::fs::create_dir(b.join("Some CD")).unwrap();
+    std::fs::copy(&alone, b.join("Some CD").join("Renamed.dir")).unwrap();
+    let file = open_source(&alone).unwrap();
+    assert!(matches!(file, Source::File(_)));
+    let folder = open_source(&b.join("Some CD")).unwrap();
+    assert!(matches!(folder, Source::Folder(_)));
+    let ka = content_key(&file, None).unwrap();
+    assert_eq!(
+        ka,
+        content_key(&folder, None).unwrap(),
+        "same movie, same key"
+    );
+    // a different movie, or another encoding, is another key
+    let c = tmp("ckc");
+    let other = open_source(&movie(&c, "Work.dir", 8)).unwrap();
+    assert_ne!(ka, content_key(&other, None).unwrap(), "content");
+    assert_ne!(ka, content_key(&file, Some("big5")).unwrap(), "encoding");
+}
+
+#[test]
+fn a_library_finds_an_entry_by_content_key() {
+    let root = tmp("ckfind");
+    let mut lib = Library::default();
+    let mut e = entry(&export(&root, "Work"), FP);
+    e.content = Some("k1".into());
+    lib.upsert(e);
+    assert_eq!(
+        lib.find_content("k1").map(|e| e.fingerprint.as_str()),
+        Some(FP)
+    );
+    assert!(lib.find_content("k2").is_none());
+    assert!(
+        lib.find_content("").is_none(),
+        "an empty key matches nothing"
+    );
+}
+
+#[test]
+fn an_input_inside_an_export_folder_belongs_to_that_entry() {
+    let root = tmp("owner");
+    let mut lib = Library::default();
+    let dir = export(&root, "Vigilance 1.0");
+    lib.upsert(entry(&dir, FP));
+    assert_eq!(lib.owner_of(&dir).map(|e| e.fingerprint.as_str()), Some(FP));
+    assert!(
+        lib.owner_of(&dir.join("movie")).is_some(),
+        "a folder inside it"
+    );
+    // a sibling whose name only starts the same is not inside it
+    let sibling = export(&root, "Vigilance 1.0 (2)");
+    assert!(lib.owner_of(&sibling).is_none());
+    assert!(lib.owner_of(&root).is_none(), "the parent is not inside it");
+    // a link that leads into the export counts as inside it
+    let elsewhere = tmp("ownerlink");
+    std::os::unix::fs::symlink(&dir, elsewhere.join("link")).unwrap();
+    assert!(lib.owner_of(&elsewhere.join("link")).is_some());
+    assert!(lib.owner_of(Path::new("/does/not/exist")).is_none());
+}
+
+#[test]
+fn le_papillon_as_stuffit_and_as_its_projector_is_one_work() {
+    use revival_app::library::content_key;
+    use revival_core::pipeline::open_source;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../samples/Multilingue");
+    let (sit, osx) = (dir.join("Le_Papillon.sit"), dir.join("Le_Papillon.osx"));
+    let required = std::env::var("REVIVAL_REQUIRE_SAMPLES").as_deref() == Ok("1");
+    if !sit.is_file() || !osx.is_file() {
+        assert!(!required, "samples/Multilingue is missing");
+        return;
+    }
+    let archive = open_source(&sit).unwrap();
+    let projector = open_source(&osx).unwrap();
+    assert_eq!(
+        content_key(&archive, None).unwrap(),
+        content_key(&projector, None).unwrap()
+    );
 }
