@@ -1,0 +1,14 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #ddd; font: 13px -apple-system, BlinkMacSystemFont, sans-serif; }
+/* the movie keeps its own stage size and is centred in the window; this is
+   the layout the user saw working in the app (b56aee1) */
+#stage { width: 100%; height: 100%; display: grid; place-items: center; }
+.toolbar { position: fixed; top: 8px; right: 8px; display: flex; gap: 4px; align-items: center; padding: 4px; background: rgba(28, 28, 28, .88); border: 1px solid rgba(255, 255, 255, .12); border-radius: 8px; opacity: 0; transition: opacity .2s; z-index: 10; }
+.toolbar.visible, .toolbar:hover, .toolbar:focus-within { opacity: 1; }
+.toolbar button { font: inherit; color: #eee; background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 4px 9px; cursor: pointer; }
+.toolbar button:hover { background: rgba(255, 255, 255, .1); }
+.message { position: fixed; left: 0; right: 0; bottom: 0; margin: 0; padding: 8px 12px; background: #222; z-index: 10; }
+[hidden] { display: none !important; }
+.toolbar button[aria-pressed="true"] { border-color: #e0765c; color: #fff; }
+.toolbar .sep { width: 1px; height: 16px; background: rgba(255, 255, 255, .2); margin: 0 2px; }
+.toolbar a.back { color: #eee; text-decoration: none; padding: 4px 9px; }
+.message code { font: 12px ui-monospace, Menlo, monospace; }

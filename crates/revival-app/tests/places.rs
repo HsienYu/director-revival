@@ -1,0 +1,220 @@
+#![allow(clippy::unwrap_used)] // panicking on bad test setup is intended
+
+//! Where the app writes exports, and which paths it agrees to open.
+
+use revival_app::places::{allocate_output, is_inside};
+use std::path::PathBuf;
+
+fn tempdir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("revival-app-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.canonicalize().unwrap()
+}
+
+#[test]
+fn outputs_are_named_after_the_input_and_never_reused() {
+    let root = tempdir("alloc");
+    let a = allocate_output(&root, "Vigilance 1.0").unwrap();
+    assert_eq!(a, root.join("Vigilance 1.0"));
+    assert!(a.is_dir(), "created");
+    let b = allocate_output(&root, "Vigilance 1.0").unwrap();
+    assert_eq!(b, root.join("Vigilance 1.0 (2)"));
+    let c = allocate_output(&root, "Vigilance 1.0").unwrap();
+    assert_eq!(c, root.join("Vigilance 1.0 (3)"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn hostile_input_names_stay_inside_the_root() {
+    let root = tempdir("hostile");
+    for name in [
+        "../../escape",
+        "/etc",
+        "..",
+        "a/b",
+        "CON",
+        "\u{202e}gpj.exe",
+    ] {
+        let out = allocate_output(&root, name).unwrap();
+        assert!(
+            out.starts_with(&root) && out.parent().unwrap() == root,
+            "{name:?} -> {}",
+            out.display()
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn only_paths_inside_an_export_may_be_opened() {
+    let root = tempdir("inside");
+    let export = allocate_output(&root, "movie").unwrap();
+    std::fs::write(export.join("index.html"), "x").unwrap();
+    assert!(is_inside(&export, &export.join("index.html")));
+    assert!(is_inside(&export, &export));
+    assert!(!is_inside(&export, &root.join("other.html")));
+    assert!(
+        !is_inside(&export, &export.join("../other.html")),
+        "dot-dot"
+    );
+    assert!(!is_inside(&export, std::path::Path::new("/etc/hosts")));
+    std::os::unix::fs::symlink("/etc/hosts", export.join("link.html")).unwrap();
+    assert!(
+        !is_inside(&export, &export.join("link.html")),
+        "symlink pointing outside"
+    );
+    assert!(
+        !is_inside(&export, &export.join("missing.html")),
+        "must exist"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ---------- revival:// resolution (serves movies to the player) ----------
+
+use revival_app::places::resolve_served;
+
+fn served_fixture(tag: &str) -> (PathBuf, PathBuf) {
+    let root = tempdir(tag);
+    let export = allocate_output(&root, "Vigilance 1.0").unwrap();
+    std::fs::create_dir_all(export.join("movie")).unwrap();
+    std::fs::write(export.join("movie/Vigilance 1.0_1.dxr"), b"RIFX").unwrap();
+    std::fs::write(root.join("secret.txt"), b"outside").unwrap();
+    (root, export)
+}
+
+#[test]
+fn a_movie_inside_an_export_is_served() {
+    let (root, export) = served_fixture("serve-ok");
+    let exports = vec![export.clone()];
+    assert_eq!(
+        resolve_served(&exports, "/0/movie/Vigilance%201.0_1.dxr"),
+        Some(
+            export
+                .join("movie/Vigilance 1.0_1.dxr")
+                .canonicalize()
+                .unwrap()
+        )
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn nothing_outside_the_exports_is_served() {
+    let (root, export) = served_fixture("serve-hostile");
+    std::os::unix::fs::symlink(root.join("secret.txt"), export.join("movie/link.dxr")).unwrap();
+    let exports = vec![export];
+    for hostile in [
+        "/0/../secret.txt",
+        "/0/%2e%2e/secret.txt",
+        "/0/movie/%2E%2E/%2E%2E/secret.txt",
+        "/0/..%2Fsecret.txt",
+        "/0/movie%2F..%2F..%2Fsecret.txt",
+        "/1/movie/Vigilance%201.0_1.dxr",
+        "/-1/x",
+        "/abc/x",
+        "//etc/hosts",
+        "/0//etc/hosts",
+        "/0/movie/link.dxr",
+        "/0/movie",
+        "/0/",
+        "",
+        "/0/movie/%zz.dxr",
+        "/0/movie/a%00.dxr",
+    ] {
+        assert_eq!(resolve_served(&exports, hostile), None, "{hostile:?}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn encoded_paths_resolve_back_to_the_same_file() {
+    use revival_app::places::encode_path;
+    let (root, export) = served_fixture("roundtrip");
+    let odd = export.join("movie/a #b?c%d 監視.dxr");
+    std::fs::write(&odd, b"RIFX").unwrap();
+    let exports = vec![export.clone()];
+    for rel in ["movie/Vigilance 1.0_1.dxr", "movie/a #b?c%d 監視.dxr"] {
+        let url_path = format!("/0/{}", encode_path(std::path::Path::new(rel)));
+        assert!(!url_path.contains([' ', '#', '?']), "{url_path}");
+        assert_eq!(
+            resolve_served(&exports, &url_path),
+            Some(export.join(rel).canonicalize().unwrap()),
+            "{rel}"
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn only_issued_movies_are_served_not_other_export_files() {
+    use revival_app::places::serve_allowed;
+    let (root, export) = served_fixture("issued");
+    std::fs::write(export.join("manifest.csv"), "cast,member\n").unwrap();
+    let movie = export
+        .join("movie/Vigilance 1.0_1.dxr")
+        .canonicalize()
+        .unwrap();
+    let exports = vec![export.clone()];
+    let playable = vec![movie.clone()];
+    assert_eq!(
+        serve_allowed(&exports, &playable, "/0/movie/Vigilance%201.0_1.dxr"),
+        Some(movie)
+    );
+    assert_eq!(
+        serve_allowed(&exports, &playable, "/0/manifest.csv"),
+        None,
+        "inside the export but not a played movie"
+    );
+    assert_eq!(
+        serve_allowed(&exports, &[], "/0/movie/Vigilance%201.0_1.dxr"),
+        None,
+        "nothing issued yet"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_reexport_replaces_the_folder_in_one_step() {
+    use revival_app::places::{allocate_scratch, swap_in};
+    let root = tempdir("swap");
+    let old = root.join("Vigilance");
+    std::fs::create_dir_all(old.join("movie")).unwrap();
+    std::fs::write(old.join("old.txt"), b"old").unwrap();
+    let new = allocate_scratch(&root, "Vigilance").unwrap();
+    assert!(new.starts_with(&root) && new != old);
+    assert!(
+        new.file_name().unwrap().to_string_lossy().starts_with('.'),
+        "hidden while being written"
+    );
+    std::fs::write(new.join("new.txt"), b"new").unwrap();
+    swap_in(&root, &old, &new).unwrap();
+    assert!(old.join("new.txt").exists() && !old.join("old.txt").exists());
+    assert!(!new.exists());
+    let left: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(
+        left,
+        vec![std::ffi::OsString::from("Vigilance")],
+        "nothing left behind"
+    );
+}
+
+#[test]
+fn a_failed_swap_leaves_the_old_export_alone() {
+    use revival_app::places::swap_in;
+    let root = tempdir("swapfail");
+    let old = root.join("Vigilance");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("old.txt"), b"old").unwrap();
+    assert!(swap_in(&root, &old, &root.join(".missing")).is_err());
+    assert_eq!(std::fs::read(old.join("old.txt")).unwrap(), b"old");
+    // never outside the export root
+    let outside = tempdir("elsewhere");
+    assert!(swap_in(&root, &outside, &root.join("Vigilance")).is_err());
+    assert!(outside.exists());
+}

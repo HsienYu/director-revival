@@ -1,0 +1,46 @@
+Director Revival
+================
+
+Copyright (C) 2026 the Director Revival authors. Licensed under the GNU
+General Public License version 3 (see LICENSE).
+
+Third-party code and knowledge used by this project:
+
+- Container layout knowledge (projector and embedded-movie discovery) in
+  crates/revival-core/src/container.rs and experiments/version-matrix/matrix.py
+  is ported from unpacker.py, MIT License, Copyright (c) 2023 59de44955ebd,
+  https://github.com/59de44955ebd/unpacker.py
+
+- ProjectorRays (https://github.com/ProjectorRays/ProjectorRays), Mozilla
+  Public License 2.0, is used as an external program to decompile Lingo. When
+  a ProjectorRays binary is distributed with this tool, its source is available
+  at the URL above (commit 6f9bcebf626b43719abe2affcbbcb041d154d666).
+  scripts/build_projectorrays.sh links mpg123 (LGPL-2.1,
+  https://www.mpg123.de) statically into that binary. Before such a binary
+  is distributed, the LGPL relinking obligation must be met (ship the object
+  files or link mpg123 dynamically); the binary is currently built locally
+  only.
+
+- The built-in palette tables in crates/revival-core/src/palette_tables.rs
+  are derived (by crates/revival-core/examples/gen_palettes.rs) from
+  test/data/predefined_palettes.dir in lham/tonguetwister, MIT License,
+  https://github.com/lham/tonguetwister
+
+- The desktop app's "Play" window runs dirplayer-rs
+  (https://github.com/igorlira/dirplayer-rs, commit
+  68376fbb4494a6bbad4c70081ecdcb99814a74c9), GNU GPL-3.0, built from source by
+  scripts/build_dirplayer.sh into crates/revival-app/ui/vendor/ and embedded
+  in the app. An app build that includes it is subject to the GPL-3.0; the
+  tool is private and not distributed (user decision, 2026-12-02).
+  Modified by patches/dirplayer/0001-page-scale-mode.patch (page-driven Fit,
+  Fill and 1:1). Exported static sites carry the player, its licence, this
+  patch and the source commit; publishing a site distributes them.
+
+Test data (downloaded by scripts/, never distributed with this project):
+
+- unpacker.py test_files: MIT, see above.
+- lham/tonguetwister test data: MIT.
+- scummvm/director-tests: GPL-2.0.
+- EmmanuelTheCreator/BlingoEngine Test/TestData/Legacy: MIT (TetriGrounds
+  demo assets are excluded by that project's licence and are not fetched).
+- n0samu/DirectorCastRipper: MIT.

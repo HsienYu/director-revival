@@ -1,0 +1,97 @@
+# Director Revival
+
+A tool that revives Macromedia/Adobe Director works (projectors for Mac OS 9, Mac OS X and Windows, `.dir`/`.dxr`/`.dcr` movies and casts). It restores the Lingo source, exports the media with a browsable viewer, plays the movies again in a desktop app, and exports them as a static website that plays in any browser. v1 is a macOS desktop app plus a command-line tool.
+
+## Layout
+
+| Path | Purpose |
+|---|---|
+| `experiments/` | Spikes (register in `experiments/README.md`) |
+| `samples/` | Local sample works and their exports; gitignored, never committed |
+
+## Build and test
+
+Requires Rust 1.100.0 (pinned in `rust-toolchain.toml`).
+
+```
+cargo build --workspace
+cargo test --workspace                              # samples skipped if absent
+REVIVAL_REQUIRE_SAMPLES=1 cargo test --workspace    # fail if any test data is missing:
+                                                    #   samples/, fixtures, corpora, ProjectorRays
+scripts/fetch_fixtures.sh                           # D4-D12 test projectors (unpacker.py, MIT)
+scripts/fetch_corpora.sh                            # 312 licensed test movies (MIT/GPL-2.0)
+scripts/build_projectorrays.sh                      # pinned ProjectorRays build
+```
+
+## Usage
+
+```
+revival unpack "<projector or movie>" -o <dir>        # extract embedded movies/casts
+revival export "<projector or movie>" -o <dir>        # PNG/TXT/WAV/ACT + manifest.csv
+revival export "<...>" -o <dir> --encoding big5       # text made on a Chinese system
+```
+
+`export` writes `bitmaps/`, `text/`, `sounds/`, `palettes/` and `original/` per cast library, plus `manifest.csv` with one row per member and its status: exported, unsupported (with the reason, e.g. a linked external file's original path), skipped, or failed. With ProjectorRays available it also writes `lingo/`: the decompiled Lingo source and an editable `.dir` movie. ProjectorRays also decompresses Shockwave movies (.dcr) before export. Use `--no-lingo` to skip this step.
+
+### Desktop app
+
+`crates/revival-app` is a macOS app (Tauri 2, Apple Silicon) with an English interface. You drop a Director file on it, or choose one, and it exports into `~/Documents/Director Revival/<name>/`. It then offers Play, Open Viewer and Show in Finder. ProjectorRays ships inside the app.
+
+- **Library**: every export is remembered in `~/Library/Application Support/local.directorrevival.app/library.json` and listed when the app starts. Adding the same file again (same bytes, same encoding) shows its existing export instead of creating `<name> (2)`. "Re-export" exports it again into the same folder; "Remove from Library" forgets it and keeps the files. The library file is checked again on every start: only folders inside `~/Documents/Director Revival` are accepted.
+- **Play** runs the movie in a player window with dirplayer-rs (GPL-3.0), with Fit, Fill, 1:1 and Restart. A Lingo error that stops the movie is shown in the window and logged to `~/Library/Logs/local.directorrevival.app/player.log`.
+- **Export Static Site** writes `<export>/site/`: a page per export that plays its movies in any browser, with Fit, Fill, 1:1, Full Screen and Restart in a toolbar that appears near the top edge, and dirplayer's licence and source notice. The site's scale modes use a small dirplayer patch (`patches/dirplayer/0001-page-scale-mode.patch`) so clicks stay mapped; checked in Chromium, WebKit and Firefox. Browsers will not play it from disk (`file://`): "Preview Site" serves it from the app on 127.0.0.1 (a random port, GET only, files inside `site/` only, until the app quits) and opens it in the default browser. To publish it, upload the folder to any web host. Publishing it distributes dirplayer under GPL-3.0 and the movies themselves.
+
+Build a signed and notarized DMG with `scripts/build_app.sh`. It needs:
+- `app-signing.env`: copy `app-signing.env.example` and set `chmod 600`. It names the Developer ID Application identity and the notarytool Keychain profile.
+- tauri-cli installed project-locally: `cargo install tauri-cli --version 2.12.5 --locked --root vendor/tools`.
+
+The manual checks are in `tests/manual/desktop-app.md`.
+
+### Viewer
+
+`export` also writes `index.html` (with `viewer.css`, `viewer.js`, `data.js`) into the output folder. Double-click it: it works offline from `file://`, with no server. It offers a member grid with cast/type filters and search, a detail panel (image, sound, text and reference point), the Lingo source, and an About page. Deep links select a view: `index.html#lib=homme&num=5`, `#tab=lingo&script=3`, `#movie=2` (projectors with several movies), `#q=name`. Checked in Chromium and Firefox; see `tests/manual/viewer.md`.
+
+### ProjectorRays
+
+ProjectorRays is built from source at a pinned commit: `scripts/build_projectorrays.sh` (needs `brew install boost mpg123`) writes `vendor/projectorrays/bin/projectorrays`, with mpg123 linked statically, so it depends only on system libraries. `revival` finds it next to itself, in an app bundle's `Resources`, or in the development `vendor/` path, and never by searching `PATH` or parent folders. `REVIVAL_PROJECTORRAYS` overrides the location. It must not be writable by others.
+
+ProjectorRays parses the same untrusted files, so it runs under macOS `sandbox-exec` with a deny-by-default profile:
+- it may execute only itself;
+- it may read only system libraries and a private work directory holding a copy of the input;
+- it may write only that work directory;
+- it has no network access and cannot query the machine's name;
+- it has a timeout and an output cap.
+
+Its output is copied out under the same naming rules as everything else.
+
+Note: mpg123 is LGPL-2.1 (see `NOTICE`). The static build is fine for local use; distributing it needs the LGPL relinking obligation handled.
+
+| Path | Purpose |
+|---|---|
+| `crates/revival-core` | Library: container unpacking, chunk and member decoding, export |
+| `crates/revival-cli` | `revival` command-line tool |
+| `crates/revival-app` | Desktop app (Tauri) |
+
+## Status
+
+Working: the `revival` CLI and a signed, notarized macOS app (arm64): export, library, playback with dirplayer-rs, and static-site export. Known gaps are listed in `NOTICE` and in the manual protocols under `tests/manual/`.
+
+## Development sample
+
+The tool was developed against one real work: *Vigilance 1.0*, a Macromedia Director 8 projector built on Mac OS 9 for PowerPC. Only its data fork survived, so it no longer runs on any current Mac. The sample is not part of this repository; tests that need it are skipped unless it is present (`REVIVAL_REQUIRE_SAMPLES=1` makes its absence a failure).
+
+From it the tool recovers:
+- the embedded Director movie, re-wrapped so other tools can read it (the movie's `mmap` uses absolute offsets inside the projector, so the file is kept whole and only the first 32 bytes are replaced with a RIFX header);
+- 38 Lingo scripts through ProjectorRays, and an editable, unprotected `.dir`;
+- 3,682 cast members from nine embedded cast libraries: bitmaps as PNG (with the movie's custom 256-colour palette), text as UTF-8, sounds as WAV, and the palette as an Adobe Color Table;
+- a playable copy that runs in the app and in an exported static site.
+
+Notes from that recovery:
+- 32-bit bitmaps are exported as RGB only: their alpha planes are inconsistent, and Director 8 does not use alpha (alpha support starts in 8.5).
+- Film loops, shapes and buttons have no media of their own; their bitmaps are exported.
+- The embedded PFR font ("UniversalEight") is drawn through dirplayer's outline mode, because its default glyph path garbles it.
+- `experiments/vigilance-extract/` holds the first, manual export scripts.
+
+## License
+
+Director Revival is licensed under the GNU General Public License version 3 (`LICENSE`). Its player is dirplayer-rs, also GPL-3.0, with one small change in `patches/dirplayer/`. Third-party components and their licences are listed in `NOTICE`.

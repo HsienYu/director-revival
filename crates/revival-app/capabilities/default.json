@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The main window: core events only (drag and drop). Files are chosen, exported and opened by Rust commands, never by the page.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

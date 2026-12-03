@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/revival-core", "crates/revival-cli", "crates/revival-app"]
+# third-party sources built by scripts/ (dirplayer-rs) are not part of this workspace
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "GPL-3.0-only"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1

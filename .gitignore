@@ -1,0 +1,43 @@
+# Artwork and anything derived from it never enters git (copyright of the original authors)
+samples/
+fixtures/
+*.dir
+*.dxr
+*.dcr
+*.cst
+*.cxt
+*.cct
+*.exe
+*.app
+*.data
+
+# Build and tool output
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+vendor/projectorrays/bin/
+vendor/projectorrays/src/
+.pytest_cache/
+test-output/
+
+# Secrets
+.env
+*.env
+!*.env.example
+*.p12
+*.p8
+*.mobileprovision
+
+.DS_Store
+
+# Rust
+target/
+vendor/tools/
+
+# Tauri app: generated schemas and the sidecar copied from vendor/
+crates/revival-app/gen/
+crates/revival-app/binaries/
+vendor/dirplayer/
+crates/revival-app/ui/vendor/

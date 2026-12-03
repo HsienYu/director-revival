@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Player</title>
+<link rel="stylesheet" href="player.css">
+</head>
+<body>
+<main id="stage"></main>
+<nav id="toolbar" class="toolbar" aria-label="Player controls">
+  <button type="button" data-mode="fit" title="Fit the stage to the window">Fit</button>
+  <button type="button" data-mode="fill" title="Fill the window (edges may be cropped)">Fill</button>
+  <button type="button" data-mode="none" title="Original size">1:1</button>
+  <span class="sep"></span>
+  <button type="button" id="restart" title="Restart the movie">Restart</button>
+</nav>
+<p id="message" class="message" hidden></p>
+<script src="player.js"></script>
+<script src="vendor/dirplayer-polyfill.js" data-disable-flash></script>
+<script src="player-start.js"></script>
+</body>
+</html>

@@ -1,0 +1,387 @@
+//! ProjectorRays (MPL-2.0) as an untrusted subprocess.
+//!
+//! ProjectorRays parses the same hostile files we do, in C++, and names its
+//! output after cast and script names from the file. So it runs:
+//! - inside `sandbox-exec` on macOS with a deny-by-default profile: it may
+//!   execute only itself, read only system libraries, its own binary and a
+//!   fresh work directory holding a copy of the input, write only to that
+//!   work directory, and has no network access (it is built with mpg123
+//!   linked statically, so it needs nothing from Homebrew);
+//! - in its own process group, killed as a group when it exceeds the timeout;
+//! - with stdout/stderr capped, and its output copied out afterwards under
+//!   our own naming rules ([`safe_file_stem`] per path component, symlinks
+//!   skipped, no overwrite) within a byte and file budget.
+//!
+//! The binary is found only in fixed places (never by walking up the
+//! directory tree or along `$PATH`) and must not be writable by others.
+
+use crate::error::{Error, Result};
+use crate::paths::safe_file_stem;
+use crate::text::for_terminal;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+/// Read-only system locations the (statically linked) decompiler needs:
+/// system libraries and the dyld shared cache. No user data, no Homebrew.
+const SYSTEM_READ: &[&str] = &["/usr/lib", "/System", "/private/var/db/dyld"];
+/// Extra allowances for tests whose fake decompilers are /bin/sh scripts.
+const TEST_SHELL: &[&str] = &["/bin", "/usr/bin", "/private/etc"];
+/// Captured stdout/stderr per stream.
+const MAX_STREAM_BYTES: u64 = 1024 * 1024;
+const MAX_OUTPUT_FILES: usize = 100_000;
+
+#[derive(Debug, Clone)]
+pub struct Decompiler {
+    pub binary: PathBuf,
+    pub timeout: Duration,
+    /// Total bytes of output accepted from one run.
+    pub output_limit: u64,
+    /// See [`Decompiler::allow_shell_for_tests`].
+    shell_for_tests: bool,
+}
+
+/// A work directory removed when dropped.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn new() -> Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("revival-pr-{}-{n}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        // canonical form: the sandbox matches real paths (/var -> /private/var)
+        Ok(WorkDir(dir.canonicalize()?))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sbpl_string(p: &Path) -> String {
+    format!(
+        "\"{}\"",
+        p.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
+}
+
+/// `(literal ...)` for every ancestor of `p`: resolving a path stats each
+/// component, so metadata access is granted along these paths only.
+fn ancestors(p: &Path) -> String {
+    p.ancestors()
+        .skip(1)
+        .map(|a| format!(" (literal {})", sbpl_string(a)))
+        .collect()
+}
+
+/// Deny-by-default sandbox profile for one run: execute only the decompiler,
+/// read only system libraries and the work directory, write only the work
+/// directory, no network, no other processes. Kernel parameters are
+/// readable (language runtimes query page sizes) except those that identify
+/// the machine, which could otherwise be written into a shared export.
+fn sandbox_profile(binary: &Path, work: &Path, shell_for_tests: bool) -> String {
+    let (bin, work_s) = (sbpl_string(binary), sbpl_string(work));
+    let system: String = SYSTEM_READ
+        .iter()
+        .map(|p| format!(" (subpath \"{p}\")"))
+        .collect();
+    let mut profile = format!(
+        "(version 1)(deny default)\n\
+         (allow process-exec (literal {bin}))\n\
+         (allow file-read* (literal {bin}) (subpath {work_s}){system} (literal \"/\") \
+         (literal \"/dev/null\") (literal \"/dev/urandom\"))\n\
+         (allow file-read-metadata (literal {bin}) (subpath {work_s}){system}{}{} (literal \"/dev/null\"))\n\
+         (allow file-write* (subpath {work_s}) (literal \"/dev/null\"))\n\
+         (allow sysctl-read)\
+         (deny sysctl-read (sysctl-name \"kern.hostname\") (sysctl-name \"kern.bootsessionuuid\") \
+         (sysctl-name \"kern.uuid\"))\n\
+         (deny network*)",
+        ancestors(binary),
+        ancestors(work)
+    );
+    if shell_for_tests {
+        let shell: String = TEST_SHELL
+            .iter()
+            .map(|p| format!(" (subpath \"{p}\")"))
+            .collect();
+        let _ = std::fmt::Write::write_fmt(
+            &mut profile,
+            format_args!(
+                "\n(allow process-fork)(allow process-exec{shell})\
+                 (allow file-read*{shell} (literal \"/dev/zero\"))(allow file-read-metadata{shell})"
+            ),
+        );
+    }
+    profile
+}
+
+#[cfg(unix)]
+fn trusted_owner(uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let ours = std::env::current_exe()
+        .ok()
+        .and_then(|e| std::fs::metadata(e).ok())
+        .map(|m| m.uid());
+    uid == 0 || Some(uid) == ours
+}
+
+/// A binary we are willing to run. On its canonical path: the file is a
+/// regular file owned by root or by the owner of the running program and not
+/// writable by group or others; every directory above it is owned by root or
+/// that same user, is not writable by others unless sticky (like /tmp), and
+/// is group-writable only if owned by root (like /Applications).
+pub fn is_trusted_binary(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(real) = path.canonicalize() else {
+            return false;
+        };
+        let Ok(meta) = std::fs::metadata(&real) else {
+            return false;
+        };
+        if !meta.is_file() || meta.permissions().mode() & 0o022 != 0 || !trusted_owner(meta.uid()) {
+            return false;
+        }
+        real.ancestors().skip(1).all(|dir| {
+            let Ok(m) = std::fs::metadata(dir) else {
+                return false;
+            };
+            let mode = m.permissions().mode();
+            let sticky = mode & 0o1000 != 0;
+            trusted_owner(m.uid())
+                && (mode & 0o002 == 0 || sticky)
+                && (mode & 0o020 == 0 || m.uid() == 0 || sticky)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+impl Decompiler {
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
+        Decompiler {
+            binary: binary.into(),
+            timeout: Duration::from_secs(300),
+            output_limit: 4 * 1024 * 1024 * 1024,
+            shell_for_tests: false,
+        }
+    }
+
+    /// Let the sandboxed process run `/bin/sh` and the tools in `/bin` and
+    /// `/usr/bin`. Only for tests whose fake decompilers are shell scripts;
+    /// the real ProjectorRays needs none of this, so never use it otherwise.
+    pub fn allow_shell_for_tests(mut self) -> Self {
+        self.shell_for_tests = true;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn with_output_limit(mut self, bytes: u64) -> Self {
+        self.output_limit = bytes;
+        self
+    }
+
+    /// Find ProjectorRays: `$REVIVAL_PROJECTORRAYS`, else next to the running
+    /// executable, in an app bundle's `Resources`, or in the development
+    /// `vendor/projectorrays/bin` two levels above `target/<profile>/`.
+    pub fn locate() -> Option<Self> {
+        let explicit = std::env::var_os("REVIVAL_PROJECTORRAYS").map(PathBuf::from);
+        let exe = std::env::current_exe().ok();
+        Self::locate_from(explicit.as_deref(), exe.as_deref())
+    }
+
+    /// [`locate`](Self::locate) with its inputs made explicit (for tests).
+    pub fn locate_from(explicit: Option<&Path>, exe: Option<&Path>) -> Option<Self> {
+        if let Some(p) = explicit {
+            // an explicit setting wins, but only if it names a trusted file
+            return is_trusted_binary(p).then(|| Decompiler::new(p));
+        }
+        let dir = exe?.parent()?;
+        let candidates = [
+            dir.join("projectorrays"),
+            dir.join("../Resources/projectorrays"),
+            dir.join("../../vendor/projectorrays/bin/projectorrays"),
+        ];
+        candidates
+            .into_iter()
+            .find(|p| is_trusted_binary(p))
+            .map(Decompiler::new)
+    }
+
+    /// Unprotect/decompress `input` and dump its Lingo; the results are copied
+    /// into `dest`. Returns the paths written.
+    pub fn decompile(&self, input: &Path, dest: &Path) -> Result<Vec<PathBuf>> {
+        if !self.binary.is_file() {
+            return Err(Error::Tool(format!(
+                "ProjectorRays not found at {}",
+                self.binary.display()
+            )));
+        }
+        let binary = self.binary.canonicalize()?;
+        // checked again here, immediately before running it
+        if !is_trusted_binary(&binary) {
+            return Err(Error::Tool(format!(
+                "{} is not trusted (writable by others, or owned by another user)",
+                binary.display()
+            )));
+        }
+        let work = WorkDir::new()?;
+        let (inbox, out) = (work.0.join("in"), work.0.join("out"));
+        std::fs::create_dir(&inbox)?;
+        std::fs::create_dir(&out)?;
+        // the sandbox reads only inside the work directory, so copy the input in
+        let name = safe_file_stem(&input.file_name().unwrap_or_default().to_string_lossy());
+        let staged = inbox.join(name);
+        std::fs::copy(input, &staged)?;
+        let mut cmd = if Path::new(SANDBOX_EXEC).is_file() {
+            let mut c = Command::new(SANDBOX_EXEC);
+            c.arg("-p")
+                .arg(sandbox_profile(&binary, &work.0, self.shell_for_tests))
+                .arg(&binary);
+            c
+        } else if std::env::var("REVIVAL_ALLOW_UNSANDBOXED").as_deref() == Ok("1") {
+            Command::new(&binary)
+        } else {
+            return Err(Error::Tool(
+                "sandbox-exec is unavailable; set REVIVAL_ALLOW_UNSANDBOXED=1 to run ProjectorRays without it".into(),
+            ));
+        };
+        cmd.arg("decompile")
+            .arg(&staged)
+            .arg("-o")
+            .arg(&out)
+            .arg("--dump-scripts");
+        cmd.current_dir(&work.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::Tool(format!("cannot start {}: {e}", binary.display())))?;
+        let drain = |r: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut r) = r {
+                    // keep at most the cap, then discard the rest so the child never blocks
+                    let _ = (&mut r).take(MAX_STREAM_BYTES).read_to_end(&mut buf);
+                    let _ = std::io::copy(&mut r, &mut std::io::sink());
+                }
+                buf
+            })
+        };
+        let out_thread = drain(
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        );
+        let err_thread = drain(
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        );
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if start.elapsed() > self.timeout {
+                // kill the whole process group, including anything it spawned
+                let _ = Command::new("/bin/kill")
+                    .arg("-KILL")
+                    .arg(format!("-{}", child.id()))
+                    .status();
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Tool(format!(
+                    "timed out after {:?} on {}",
+                    self.timeout,
+                    input.display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _stdout = out_thread.join().unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
+        if !status.success() {
+            let msg = stderr
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("no message");
+            return Err(Error::Tool(format!(
+                "failed ({status}) on {}: {}",
+                input.display(),
+                for_terminal(msg, 300)
+            )));
+        }
+        let mut copy = Copy {
+            written: Vec::new(),
+            bytes: 0,
+            limit: self.output_limit,
+        };
+        copy.tree(&out, dest)?;
+        Ok(copy.written)
+    }
+}
+
+/// Copy regular files out of the work directory within a budget, sanitising
+/// every path component and never following symlinks or overwriting files.
+struct Copy {
+    written: Vec<PathBuf>,
+    bytes: u64,
+    limit: u64,
+}
+
+impl Copy {
+    fn tree(&mut self, src: &Path, dest: &Path) -> Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(src)?.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let meta = std::fs::symlink_metadata(e.path())?;
+            let target = dest.join(safe_file_stem(&e.file_name().to_string_lossy()));
+            if meta.is_dir() {
+                self.tree(&e.path(), &target)?;
+            } else if meta.is_file() {
+                self.bytes = self.bytes.saturating_add(meta.len());
+                if self.bytes > self.limit || self.written.len() >= MAX_OUTPUT_FILES {
+                    return Err(Error::Tool(format!(
+                        "decompiler output exceeds the limit ({} bytes, {MAX_OUTPUT_FILES} files)",
+                        self.limit
+                    )));
+                }
+                std::fs::create_dir_all(dest)?;
+                let mut from = std::fs::File::open(e.path())?;
+                let mut to = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+                std::io::copy(&mut from, &mut to)?;
+                self.written.push(target);
+            }
+        }
+        Ok(())
+    }
+}

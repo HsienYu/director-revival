@@ -1,0 +1,69 @@
+diff --git a/src/views/Stage/index.tsx b/src/views/Stage/index.tsx
+index d426dc5..e90f270 100644
+--- a/src/views/Stage/index.tsx
++++ b/src/views/Stage/index.tsx
+@@ -66,6 +66,8 @@ function safeSetPointerCapture(el: HTMLElement, pointerId: number) {
+ // zoom the stage to 133% (too zoomed). Clamp to `scale` so we only ever snap
+ // DOWN to a crisp value, otherwise fall back to the raw scale (exact fit).
+ function getEffectiveScale(scale: number): number {
++  // Director Revival: when the page sets a scale mode it wants the exact scale
++  if (typeof window !== "undefined" && (window as any).__dirplayerScaleMode) return scale;
+   const dpr = (typeof window !== "undefined" ? window.devicePixelRatio : null) ?? 1;
+   const physicalScale = scale * dpr;
+   if (physicalScale < 1) return scale;
+@@ -304,6 +306,7 @@ export default function Stage({ showControls, enableGestures }: { showControls?:
+   // but each time we simply re-center, which is the correct initial behavior.
+   useEffect(() => {
+     if (!outerWidth || !outerHeight) return;
++    if ((window as any).__dirplayerScaleMode) return; // Director Revival: the page drives scale and pan
+     if (!userHasPannedRef.current) {
+       if (stageWidth && stageHeight) {
+         const es = getEffectiveScale(scaleRef.current);
+@@ -324,6 +327,33 @@ export default function Stage({ showControls, enableGestures }: { showControls?:
+     prevOuterSizeRef.current = { w: outerWidth, h: outerHeight };
+   }, [outerWidth, outerHeight, stageWidth, stageHeight]);
+ 
++  // Director Revival: scale mode set by the page (window.__dirplayerScaleMode:
++  // "fit" | "fill" | "none") from the movie's own stage size
++  // (window.__dirplayerStageSize = [w, h]); changes arrive as a
++  // "dirplayer-scale-mode" event. Unset: dirplayer behaves as upstream.
++  const [pageScaleMode, setPageScaleMode] = useState<string | undefined>(() => (window as any).__dirplayerScaleMode);
++  useEffect(() => {
++    const onMode = () => setPageScaleMode((window as any).__dirplayerScaleMode);
++    window.addEventListener("dirplayer-scale-mode", onMode);
++    return () => window.removeEventListener("dirplayer-scale-mode", onMode);
++  }, []);
++  useEffect(() => {
++    const given = (window as any).__dirplayerStageSize;
++    if (!pageScaleMode || !Array.isArray(given) || !outerWidth || !outerHeight) return;
++    const sw = Number(given[0]), sh = Number(given[1]);
++    if (!(sw > 1 && sh > 1)) return;
++    const fit = Math.min(outerWidth / sw, outerHeight / sh);
++    const fill = Math.max(outerWidth / sw, outerHeight / sh);
++    const s = pageScaleMode === "fit" ? fit : pageScaleMode === "fill" ? fill : 1;
++    userHasPannedRef.current = false;
++    scaleRef.current = s;
++    effectiveScaleRef.current = s;
++    setScale(s);
++    const p = { x: (outerWidth - sw * s) / 2, y: (outerHeight - sh * s) / 2 };
++    panRef.current = p;
++    setPan(p);
++  }, [pageScaleMode, outerWidth, outerHeight]);
++
+   // Trackpad pinch-to-zoom and two-finger pan via wheel events.
+   // Must be a non-passive listener so we can call preventDefault().
+   useEffect(() => {
+@@ -471,8 +501,11 @@ export default function Stage({ showControls, enableGestures }: { showControls?:
+   }
+ 
+   function isInsideCanvas(c: Pt): boolean {
+-    if (!stageWidth || !stageHeight) return false;
+-    return c.x >= 0 && c.y >= 0 && c.x < stageWidth && c.y < stageHeight;
++    const given = (window as any).__dirplayerStageSize;
++    const w = Array.isArray(given) ? Number(given[0]) : stageWidth;
++    const h = Array.isArray(given) ? Number(given[1]) : stageHeight;
++    if (!w || !h) return false;
++    return c.x >= 0 && c.y >= 0 && c.x < w && c.y < h;
+   }
+ 
+   function gestureCentroidAndDist(): { centroid: Pt; dist: number } {

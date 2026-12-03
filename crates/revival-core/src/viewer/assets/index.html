@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'">
+<title>Director Revival</title>
+<link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="mark">DR</span><h1 id="title">Director Revival</h1></div>
+  <select id="movie" aria-label="Movie" hidden></select>
+  <nav id="tabs" role="tablist"></nav>
+</header>
+<main id="main">
+  <aside id="filters" aria-label="Filters"></aside>
+  <section id="content" aria-live="polite"></section>
+  <aside id="detail" aria-label="Details"><p class="hint">Select a member to see its details.</p></aside>
+</main>
+<noscript><p class="noscript">This viewer needs JavaScript. The exported files are in the folders next to this page, listed in manifest.csv.</p></noscript>
+<script src="data.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>

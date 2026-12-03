@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Director Revival</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="bar">
+  <span class="mark">DR</span>
+  <div>
+    <h1>Director Revival</h1>
+    <p class="sub">Revive Macromedia / Adobe Director works</p>
+  </div>
+</header>
+<main>
+  <section id="drop" class="drop" tabindex="0" aria-label="Drop a file here">
+    <p class="big">Drop a Director file here</p>
+    <p class="hint">Projectors (.app, .exe, Mac OS 9), .dir, .dxr, .dcr, .cst</p>
+    <button id="choose" class="btn primary" type="button">Choose File…</button>
+  </section>
+  <section class="options">
+    <label for="encoding">Text encoding</label>
+    <select id="encoding">
+      <option value="auto">Automatic (by authoring platform)</option>
+      <option value="big5">Traditional Chinese (Big5)</option>
+      <option value="shift_jis">Japanese (Shift-JIS)</option>
+      <option value="gbk">Simplified Chinese (GBK)</option>
+      <option value="euc-kr">Korean (EUC-KR)</option>
+      <option value="macintosh">Mac Roman</option>
+      <option value="windows-1252">Windows-1252</option>
+    </select>
+  </section>
+  <section id="status" class="status" hidden></section>
+  <section id="results" class="results"></section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
