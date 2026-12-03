@@ -39,6 +39,9 @@ pub struct Item {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     pub items: Vec<Item>,
+    /// Unknown Xtra names past the listing cap, counted, not listed (kept
+    /// apart from `items` so a movie cannot dress one up as an entry).
+    pub dropped: usize,
 }
 
 /// The Xtra name at the start of an Xtra member's specific data (a
@@ -56,8 +59,16 @@ pub fn xtra_name(specific: &[u8]) -> Option<String> {
 }
 
 /// What the player does with an asset Xtra's members.
+/// The one form used to classify an Xtra name and to merge its uses:
+/// ASCII lower case without spaces. Every name with the same key gets the
+/// same status, so a variant seen first cannot hide a known problem, and
+/// known keys are finite, so only unknown names need a cap.
+fn norm(name: &str) -> String {
+    name.to_ascii_lowercase().replace(' ', "")
+}
+
 fn asset_status(name: &str) -> (Status, &'static str) {
-    match name.to_ascii_lowercase().as_str() {
+    match norm(name).as_str() {
         "quicktimemedia" | "quicktime" | "qtvr" => (
             Status::Supported,
             "drawn from the converted MP4 (patch 0002); QuickTime VR is not",
@@ -85,7 +96,7 @@ fn asset_status(name: &str) -> (Status, &'static str) {
 
 /// What the player does with a scripting Xtra.
 fn script_status(name: &str) -> (Status, &'static str) {
-    match name.to_ascii_lowercase().replace(' ', "").as_str() {
+    match norm(name).as_str() {
         "fileio" => (
             Status::Partial,
             "reading files works; the browser cannot write to the disk",
@@ -130,29 +141,36 @@ fn scripting_xtras(source: &str) -> Vec<String> {
 /// Assess a movie: the asset Xtra names of its members (one per member),
 /// its restored scripts and the number of linked files not found.
 pub fn assess(asset_xtras: &[String], scripts: &[Script], missing_links: usize) -> Report {
-    // a movie is untrusted: index items by (kind, lower-case name) and keep at
-    // most MAX_ITEMS distinct ones, noting how many more there were
-    const MAX_ITEMS: usize = 200;
+    // a movie is untrusted: items are indexed by (kind, lower-case name);
+    // names with a known status are always listed (there are few of them),
+    // unknown ones at most MAX_UNKNOWN, the rest only counted
+    const MAX_UNKNOWN: usize = 200;
     let mut items: Vec<Item> = Vec::new();
     let mut index: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
+    let mut unknown = 0usize;
     let mut dropped = 0usize;
     let mut add = |name: &str, kind: &str, status: Status, note: &str| {
-        let key = (kind.to_owned(), name.to_ascii_lowercase());
+        let key = (kind.to_owned(), norm(name));
         if let Some(&i) = index.get(&key) {
             items[i].uses += 1;
-        } else if items.len() < MAX_ITEMS {
-            index.insert(key, items.len());
-            items.push(Item {
-                name: name.to_owned(),
-                kind: kind.to_owned(),
-                uses: 1,
-                status,
-                note: note.to_owned(),
-            });
-        } else {
-            dropped += 1;
+            return;
         }
+        if status == Status::Unknown {
+            if unknown >= MAX_UNKNOWN {
+                dropped += 1;
+                return;
+            }
+            unknown += 1;
+        }
+        index.insert(key, items.len());
+        items.push(Item {
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            uses: 1,
+            status,
+            note: note.to_owned(),
+        });
     };
     for x in asset_xtras {
         let (s, n) = asset_status(x);
@@ -163,15 +181,6 @@ pub fn assess(asset_xtras: &[String], scripts: &[Script], missing_links: usize) 
             let (st, n) = script_status(&x);
             add(&x, "scripting Xtra", st, n);
         }
-    }
-    if dropped > 0 {
-        items.push(Item {
-            name: format!("{dropped} more Xtra uses"),
-            kind: "asset Xtra".into(),
-            uses: dropped,
-            status: Status::Unknown,
-            note: "not listed one by one".into(),
-        });
     }
     if missing_links > 0 {
         items.push(Item {
@@ -184,7 +193,7 @@ pub fn assess(asset_xtras: &[String], scripts: &[Script], missing_links: usize) 
             ),
         });
     }
-    Report { items }
+    Report { items, dropped }
 }
 
 impl Report {
@@ -195,16 +204,22 @@ impl Report {
             count(Status::Partial),
             count(Status::Unknown),
         );
-        if no + part + unknown == 0 {
+        if no + part + unknown == 0 && self.dropped == 0 {
             return "Everything this movie uses is supported".into();
         }
+        // a few names per status, then a count, so the summary stays short
         let names = |s: Status| {
-            self.items
+            let all: Vec<&str> = self
+                .items
                 .iter()
                 .filter(|i| i.status == s)
-                .map(|i| i.name.clone())
-                .collect::<Vec<_>>()
-                .join(", ")
+                .map(|i| i.name.as_str())
+                .collect();
+            let mut text = all.iter().take(6).copied().collect::<Vec<_>>().join(", ");
+            if all.len() > 6 {
+                text.push_str(&format!(" and {} more", all.len() - 6));
+            }
+            text
         };
         let mut parts = Vec::new();
         if no > 0 {
@@ -215,6 +230,12 @@ impl Report {
         }
         if unknown > 0 {
             parts.push(format!("unknown: {}", names(Status::Unknown)));
+        }
+        if self.dropped > 0 {
+            parts.push(format!(
+                "{} more unknown Xtra uses not listed",
+                self.dropped
+            ));
         }
         crate::text::for_terminal(&parts.join("; "), 300)
     }
@@ -235,8 +256,9 @@ impl Report {
             })
             .collect();
         format!(
-            "{{\n  \"summary\": {},\n  \"items\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"summary\": {},\n  \"dropped\": {},\n  \"items\": [\n{}\n  ]\n}}\n",
             json_string(&self.summary()),
+            self.dropped,
             items.join(",\n")
         )
     }

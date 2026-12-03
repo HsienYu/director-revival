@@ -187,9 +187,80 @@ fn a_flood_of_distinct_xtra_names_is_capped_and_fast() {
     let t = std::time::Instant::now();
     let r = assess(&assets, &scripts, 0);
     assert!(t.elapsed().as_secs_f64() < 2.0, "took {:?}", t.elapsed());
-    assert!(r.items.len() <= 201, "capped: {}", r.items.len());
+    assert!(r.items.len() <= 200, "capped: {}", r.items.len());
+    assert!(r.dropped > 0, "the cut is counted");
+}
+
+#[test]
+fn a_flood_of_unknown_names_cannot_hide_a_known_problem() {
+    // 500 unknown names first, then an Xtra the player cannot play
+    let mut assets: Vec<String> = (0..500).map(|i| format!("junk{i}")).collect();
+    assets.push("flashComponent".into());
+    let r = assess(&assets, &[], 0);
     assert!(
-        r.items.iter().any(|i| i.name.contains("more")),
-        "the cut is noted"
+        r.items
+            .iter()
+            .any(|i| i.name == "flashComponent" && i.status == Status::NotSupported),
+        "a known problem is always listed"
+    );
+    assert!(r.dropped > 0, "the overflow is counted");
+    assert!(
+        !r.items.iter().any(|i| i.name.contains("more")),
+        "no pseudo item in the list"
+    );
+    assert!(
+        r.summary().contains("not supported: flashComponent"),
+        "{}",
+        r.summary()
+    );
+    assert!(r.summary().contains("more unknown"), "{}", r.summary());
+    assert!(
+        r.to_json().contains("\"dropped\": "),
+        "{}",
+        &r.to_json()[..200]
+    );
+}
+
+#[test]
+fn spelling_variants_of_a_known_xtra_are_one_item_and_the_list_is_bounded() {
+    // the same Xtra written many ways is one entry
+    let src =
+        "on x\n  a = xtra(\"FileIO\")\n  b = xtra(\"File IO\")\n  c = xtra(\"FILE IO\")\nend\n";
+    let r = assess(&[], &[Script::from_path("m/MovieScript 1.ls", src)], 0);
+    let fileio: Vec<_> = r
+        .items
+        .iter()
+        .filter(|i| i.name.to_ascii_lowercase().replace(' ', "") == "fileio")
+        .collect();
+    assert_eq!(fileio.len(), 1, "{:?}", r.items);
+    assert_eq!(fileio[0].uses, 3);
+    // and no status class can grow the list without bound
+    let many: String = (0..5000)
+        .map(|i| format!("v = xtra(\"{}FileIO\")\n", " ".repeat(i % 60)))
+        .collect();
+    let flood = format!("on y\n{many}end\n");
+    let junk: Vec<String> = (0..5000).map(|i| format!("j{i}")).collect();
+    let r = assess(&junk, &[Script::from_path("m/MovieScript 2.ls", &flood)], 0);
+    assert!(r.items.len() <= 300, "bounded: {}", r.items.len());
+}
+
+#[test]
+fn a_spelling_variant_seen_first_cannot_hide_a_known_problem() {
+    let assets = vec!["flash Component".to_owned(), "flashComponent".to_owned()];
+    let r = assess(&assets, &[], 0);
+    assert!(
+        r.items.iter().all(|i| i.status == Status::NotSupported),
+        "{:?}",
+        r.items
+    );
+    // a flood of unknown names before and after cannot push it out either
+    let mut flood: Vec<String> = (0..5000).map(|i| format!("junk{i}")).collect();
+    flood.push("flashComponent".into());
+    flood.extend((0..5000).map(|i| format!("more{i}")));
+    let r = assess(&flood, &[], 0);
+    assert!(
+        r.items.iter().any(|i| i.status == Status::NotSupported),
+        "{}",
+        r.summary()
     );
 }

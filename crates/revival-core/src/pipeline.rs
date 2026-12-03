@@ -766,7 +766,8 @@ fn compat_for(
     if let Ok(movie) = crate::riff::Movie::parse(bytes)
         && let Ok(members) = crate::cast::members(&movie)
     {
-        // only Xtra members carry an Xtra name (QuickTime arrives as OLE)
+        // only Xtra members carry an Xtra name (QuickTime arrives as OLE);
+        // a member whose header cannot be parsed has no data to read
         for m in members.iter().filter(|m| {
             matches!(
                 m.kind,
