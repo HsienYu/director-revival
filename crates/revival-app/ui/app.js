@@ -39,7 +39,35 @@
     else if (m.lingo.indexOf("failed") === 0) { text += "; Lingo restoration failed"; }
     else { text += "; " + m.lingo + " Lingo scripts"; }
     var li = el("li", m.failed || m.lingo.indexOf("failed") === 0 ? "bad" : null, text);
-    if (m.controls) { li.appendChild(el("div", "controls-line", "Controls: " + m.controls)); }
+    // what a visitor can do, and whether the player supports what it uses
+    var lines = m.controls_lines || [];
+    var items = m.compat_items || [];
+    if (lines.length || m.compat_summary || m.controls) {
+      var box = el("div", "movie-info");
+      if (lines.length) {
+        box.appendChild(el("div", "info-title", "Controls"));
+        var ul = el("ul", "info-list");
+        lines.forEach(function (l) { ul.appendChild(el("li", null, l)); });
+        box.appendChild(ul);
+      } else if (m.controls) {
+        box.appendChild(el("div", "info-title", "Controls: " + m.controls));
+      }
+      if (m.compat_summary) {
+        box.appendChild(el("div", "info-title", "Compatibility: " + m.compat_summary));
+        if (items.length) {
+          var cl = el("ul", "info-list");
+          items.forEach(function (it) {
+            var row = el("li", null);
+            var badge = el("span", "badge " + it.status.replace(/[^a-z]/g, "-"), it.status);
+            row.appendChild(badge);
+            row.appendChild(document.createTextNode(" " + it.name + (it.uses > 1 ? " (" + it.uses + ")" : "") + (it.note ? ": " + it.note : "")));
+            cl.appendChild(row);
+          });
+          box.appendChild(cl);
+        }
+      }
+      li.appendChild(box);
+    }
     return li;
   }
 

@@ -76,7 +76,7 @@ impl VideoConverter {
             )));
         }
         let size = std::fs::metadata(input)?.len();
-        let work = WorkDir::new()?;
+        let work = WorkDir::new("revival-pr")?;
         let ext = input
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -130,6 +130,7 @@ impl VideoConverter {
             shell_for_tests: false,
             tool: "ffmpeg",
             input,
+            watch: None,
         })?;
         let meta = std::fs::symlink_metadata(&out)
             .map_err(|_| Error::Tool(format!("ffmpeg wrote no video for {}", input.display())))?;

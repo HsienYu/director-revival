@@ -42,7 +42,9 @@ Third-party code and knowledge used by this project:
   (sound playlist entries with loopCount 0, loop regions, start and end times)
   and 0006-text-fonts.patch (embedded PFR fonts anti-aliased below their
   bitmap-strike size, system fonts drawn natively under the outline setting,
-  Mac Roman member text in files saved on a Mac). Exported static sites carry the player, its licence, this
+  Mac Roman member text in files saved on a Mac) and
+  0007-pfr-bitmap-strikes.patch (every PFR bitmap strike loaded, byte-run RLE
+  decoded, strikes cropped in the file drawn from the outline instead). Exported static sites carry the player, its licence, this
   patch and the source commit; publishing a site distributes them.
 
 Test data (downloaded by scripts/, never distributed with this project):

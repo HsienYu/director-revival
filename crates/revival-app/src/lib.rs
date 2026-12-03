@@ -63,6 +63,65 @@ pub struct MovieView {
     pub play_url: Option<String>,
     /// One-line summary of the mouse and keyboard controls, when known.
     pub controls: Option<String>,
+    /// The controls in plain sentences (from `controls.json`).
+    pub controls_lines: Vec<String>,
+    /// The compatibility summary and items (from `compat.json`).
+    pub compat_summary: Option<String>,
+    pub compat_items: Vec<CompatView>,
+}
+
+/// One compatibility item, for the page.
+#[derive(Serialize, Default)]
+pub struct CompatView {
+    pub name: String,
+    pub status: String,
+    pub uses: u64,
+    pub note: String,
+}
+
+/// Read one of our JSON reports from an export folder: at most 1 MiB, never
+/// through a symlink; anything odd gives nothing.
+fn read_report(dir: &std::path::Path, name: &str) -> Option<serde_json::Value> {
+    let path = dir.join(name);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+}
+
+/// The controls lines and compatibility report of a movie's export folder.
+fn movie_reports(dir: &std::path::Path) -> (Vec<String>, Option<String>, Vec<CompatView>) {
+    let clip = |s: &str| text::for_terminal(s, 300);
+    let lines = read_report(dir, "controls.json")
+        .and_then(|v| v.get("lines").and_then(|l| l.as_array()).cloned())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(clip))
+                .take(40)
+                .collect()
+        })
+        .unwrap_or_default();
+    let compat = read_report(dir, "compat.json");
+    let summary = compat
+        .as_ref()
+        .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(clip));
+    let items = compat
+        .as_ref()
+        .and_then(|v| v.get("items").and_then(|i| i.as_array()).cloned())
+        .map(|a| {
+            a.iter()
+                .take(40)
+                .map(|i| CompatView {
+                    name: clip(i.get("name").and_then(|x| x.as_str()).unwrap_or("")),
+                    status: clip(i.get("status").and_then(|x| x.as_str()).unwrap_or("")),
+                    uses: i.get("uses").and_then(|x| x.as_u64()).unwrap_or(0),
+                    note: clip(i.get("note").and_then(|x| x.as_str()).unwrap_or("")),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (lines, summary, items)
 }
 
 #[derive(Serialize)]
@@ -266,25 +325,39 @@ fn view_of(app: &tauri::AppHandle, e: &Entry, reused: bool) -> ExportView {
     let movies = e
         .movies
         .iter()
-        .map(|m| MovieView {
-            label: m.label.clone(),
-            exported: m.exported,
-            unsupported: m.unsupported,
-            skipped: m.skipped,
-            failed: m.failed,
-            lingo: m.lingo.clone(),
-            error: m.error.clone(),
-            controls: m.controls.clone(),
-            play_url: index.and_then(|i| {
-                let (_, real) = files.iter().find(|(label, _)| *label == m.label)?;
-                let rel = real.strip_prefix(&root).ok()?;
-                if let Ok(mut list) = app.state::<Playable>().0.lock()
-                    && !list.contains(real)
-                {
-                    list.push(real.clone());
-                }
-                Some(format!("{PLAY_ORIGIN}{i}/{}", places::encode_path(rel)))
-            }),
+        .map(|m| {
+            let rel = if m.rel_dir.is_empty()
+                || !m.rel_dir.chars().all(|c| c != '/' && c != '\\')
+                || m.rel_dir == ".."
+            {
+                e.out_dir.clone()
+            } else {
+                e.out_dir.join(&m.rel_dir)
+            };
+            let reports = movie_reports(&rel);
+            MovieView {
+                label: m.label.clone(),
+                exported: m.exported,
+                unsupported: m.unsupported,
+                skipped: m.skipped,
+                failed: m.failed,
+                lingo: m.lingo.clone(),
+                error: m.error.clone(),
+                controls: m.controls.clone(),
+                controls_lines: reports.0,
+                compat_summary: reports.1,
+                compat_items: reports.2,
+                play_url: index.and_then(|i| {
+                    let (_, real) = files.iter().find(|(label, _)| *label == m.label)?;
+                    let rel = real.strip_prefix(&root).ok()?;
+                    if let Ok(mut list) = app.state::<Playable>().0.lock()
+                        && !list.contains(real)
+                    {
+                        list.push(real.clone());
+                    }
+                    Some(format!("{PLAY_ORIGIN}{i}/{}", places::encode_path(rel)))
+                }),
+            }
         })
         .collect();
     // a project's playable layout: serve exactly what its links.json lists
@@ -326,10 +399,10 @@ fn view_of(app: &tauri::AppHandle, e: &Entry, reused: bool) -> ExportView {
     }
 }
 
-/// Open what the user gave (file, folder or disc image) and fingerprint it
-/// for the library: a file by its bytes and the linked files found next to
-/// it, a folder by the content of the Director files it would export and
-/// their linked files, a disc image by its bytes.
+/// Open what the user gave (file, folder, disc image or archive) and
+/// fingerprint it for the library: a file by its bytes and the linked files
+/// found next to it, a folder by the content of the Director files it would
+/// export and their linked files, a disc image or archive by its bytes.
 fn open_and_fingerprint(
     input: &std::path::Path,
     encoding: Option<&str>,
@@ -345,7 +418,7 @@ fn open_and_fingerprint(
             library::fingerprint_with_links(&data, encoding, &links)
         }
         pipeline::Source::Folder(root) => library::fingerprint_folder(root, encoding)?,
-        pipeline::Source::Disc { image, .. } => {
+        pipeline::Source::Disc { image, .. } | pipeline::Source::Archive { archive: image, .. } => {
             library::fingerprint_file(image, encoding).map_err(|e| e.to_string())?
         }
     };

@@ -218,6 +218,19 @@ fn statement_action(line: &str) -> Option<String> {
     if l.contains(".movierate") || l.contains(".movietime") {
         return Some("control the video".into());
     }
+    if l.contains(".scrollbyline") || l.contains(".scrollbypage") || l.contains(".scrolltop") {
+        return Some("scroll text".into());
+    }
+    if l.contains(".color =")
+        || l.contains(".forecolor")
+        || l.contains(".bgcolor")
+        || l.contains(".ink =")
+        || l.contains(".blend =")
+        || (l.contains(".member =") && l.starts_with("sprite("))
+        || l.starts_with("set the member of sprite")
+    {
+        return Some("change how an item looks".into());
+    }
     if l.starts_with("alert") {
         return Some("show a message".into());
     }
@@ -375,7 +388,91 @@ pub fn analyse(scripts: &[Script], names: &[String]) -> Controls {
     out
 }
 
+/// How an input reads in a sentence.
+fn verb(c: &Control) -> String {
+    match c.device {
+        Device::Mouse => match c.event.to_ascii_lowercase().as_str() {
+            "mousedown" => "Press".into(),
+            "mouseenter" => "Pointer over".into(),
+            "mouseleave" => "Pointer leaves".into(),
+            "mousewithin" => "Pointer moving over".into(),
+            "rightmouseup" | "rightmousedown" => "Right-click".into(),
+            "mouseupoutside" => "Release outside".into(),
+            _ => "Click".into(),
+        },
+        Device::Keyboard if !c.keys.is_empty() => {
+            format!(
+                "{} {}",
+                if c.keys.len() == 1 { "Key" } else { "Keys" },
+                c.keys.join(", ")
+            )
+        }
+        Device::Keyboard => "Any key".into(),
+        Device::Pointer => "Follows the pointer".into(),
+        Device::Timer => "After a time without input".into(),
+    }
+}
+
 impl Controls {
+    /// The controls as plain sentences, inputs with the same effect merged:
+    /// "Click (2 items): go to movie "Titre", then to marker D or E".
+    pub fn lines(&self) -> Vec<String> {
+        // group by the verb and the actions with marker names taken out
+        let mut groups: Vec<(String, Vec<String>, Vec<String>, usize)> = Vec::new();
+        for c in &self.controls {
+            let v = verb(c);
+            let mut markers = Vec::new();
+            let general: Vec<String> = c
+                .actions
+                .iter()
+                .map(|a| match a.strip_prefix("go to marker ") {
+                    Some(m) => {
+                        markers.push(m.trim_matches('"').to_owned());
+                        "go to a marker".to_owned()
+                    }
+                    None => a.clone(),
+                })
+                .collect();
+            match groups.iter_mut().find(|g| g.0 == v && g.1 == general) {
+                Some(g) => {
+                    g.3 += 1;
+                    for m in markers {
+                        if !g.2.contains(&m) {
+                            g.2.push(m);
+                        }
+                    }
+                }
+                None => groups.push((v, general, markers, 1)),
+            }
+        }
+        groups
+            .into_iter()
+            .map(|(v, actions, markers, n)| {
+                let what: Vec<String> = actions
+                    .iter()
+                    .map(|a| {
+                        if a == "go to a marker" && !markers.is_empty() {
+                            format!("go to marker {}", markers.join(" or "))
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect();
+                let what = if what.is_empty() {
+                    "reacts (no effect named)".to_owned()
+                } else {
+                    what.join(", ")
+                };
+                let who = if n > 1 {
+                    format!(" ({n} items)")
+                } else {
+                    String::new()
+                };
+                crate::text::for_terminal(&format!("{v}{who}: {what}"), 300)
+            })
+            .collect()
+    }
+
     /// One short line, e.g. "4 click actions; keys D, E, F, I, S".
     pub fn summary(&self) -> String {
         let count = |d: Device| self.controls.iter().filter(|c| c.device == d).count();
@@ -436,9 +533,11 @@ impl Controls {
                 )
             })
             .collect();
+        let lines: Vec<String> = self.lines().iter().map(|l| json_string(l)).collect();
         format!(
-            "{{\n  \"summary\": {},\n  \"controls\": [\n{}\n  ]\n}}\n",
+            "{{\n  \"summary\": {},\n  \"lines\": [{}],\n  \"controls\": [\n{}\n  ]\n}}\n",
             json_string(&self.summary()),
+            lines.join(", "),
             items.join(",\n")
         )
     }

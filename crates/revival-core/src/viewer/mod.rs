@@ -186,6 +186,11 @@ fn movie_json(root: &Path, m: &MovieExport, budget: &mut usize) -> String {
         *budget = budget.saturating_sub(s.len());
         let _ = write!(j, ",\"controls\":{s}");
     }
+    if let Some(c) = read_capped(&dir.join("compat.json")) {
+        let s = json_string(&c);
+        *budget = budget.saturating_sub(s.len());
+        let _ = write!(j, ",\"compat\":{s}");
+    }
     j.push('}');
     j
 }

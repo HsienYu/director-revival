@@ -152,6 +152,11 @@
       return;
     }
     box.appendChild(el("p", { "class": "summary" }, String(data.summary || "")));
+    if (data.lines && data.lines.length) {
+      var ul = el("ul");
+      data.lines.forEach(function (l) { ul.appendChild(el("li", null, String(l))); });
+      box.appendChild(ul);
+    }
     var labels = { mouse: "Mouse", keyboard: "Keyboard", pointer: "Pointer", timer: "Timer" };
     var table = el("table", { "class": "controls-table" });
     var head = el("tr");
@@ -167,6 +172,27 @@
       table.appendChild(tr);
     });
     box.appendChild(table);
+    // compatibility: the Xtras and linked media the movie uses (compat.json)
+    var compat = null;
+    if (typeof m.compat === "string") {
+      try { compat = JSON.parse(m.compat); } catch (e) { compat = null; }
+    }
+    if (compat) {
+      box.appendChild(el("h2", null, "Compatibility"));
+      box.appendChild(el("p", { "class": "summary" }, String(compat.summary || "")));
+      if (compat.items && compat.items.length) {
+        var ct = el("table", { "class": "controls-table" });
+        var ch = el("tr");
+        ["Status", "Name", "Kind", "Uses", "Note"].forEach(function (h) { ch.appendChild(el("th", null, h)); });
+        ct.appendChild(ch);
+        compat.items.forEach(function (it) {
+          var tr = el("tr");
+          [it.status, it.name, it.kind, it.uses, it.note].forEach(function (v) { tr.appendChild(el("td", null, String(v === undefined ? "" : v))); });
+          ct.appendChild(tr);
+        });
+        box.appendChild(ct);
+      }
+    }
     c.appendChild(box);
   }
 

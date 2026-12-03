@@ -1,0 +1,712 @@
+diff --git a/vm-rust/src/director/chunks/pfr1/glyph.rs b/vm-rust/src/director/chunks/pfr1/glyph.rs
+index 4513200..5a58129 100644
+--- a/vm-rust/src/director/chunks/pfr1/glyph.rs
++++ b/vm-rust/src/director/chunks/pfr1/glyph.rs
+@@ -3104,12 +3104,17 @@ pub fn parse_bitmap_glyph(data: &[u8], char_code: u32) -> Option<BitmapGlyph> {
+         _ => (read_u_n(data, &mut pos, 2), read_u_n(data, &mut pos, 2)),
+     };
+ 
+-    let set_width = match escapement_format {
+-        0 => 0u32,
+-        1 => read_i_n(data, &mut pos, 1).max(0) as u32,
+-        2 => read_i_n(data, &mut pos, 2).max(0) as u32,
+-        _ => read_i_n(data, &mut pos, 3).max(0) as u32,
++    let raw_escapement = match escapement_format {
++        0 => None,
++        1 => Some(read_i_n(data, &mut pos, 1)),
++        2 => Some(read_i_n(data, &mut pos, 2)),
++        _ => Some(read_i_n(data, &mut pos, 3)),
+     };
++    let set_width = raw_escapement.map_or(0, |v| v.max(0) as u32);
++    // Escapement in 1/256 px: format 1 is a signed byte of whole pixels,
++    // formats 2 and 3 are already 1/256 px (FreeType pfrsbit.c,
++    // pfr_load_bitmap_metrics).
++    let escapement = raw_escapement.map(|v| if escapement_format == 1 { v * 256 } else { v });
+ 
+     let x_size = x_size.min(u16::MAX as u32) as u16;
+     let y_size = y_size.min(u16::MAX as u32) as u16;
+@@ -3148,9 +3153,15 @@ pub fn parse_bitmap_glyph(data: &[u8], char_code: u32) -> Option<BitmapGlyph> {
+             }
+             decode_rle_bitmap(remaining, x_size, y_size)
+         }
+-        _ => {
+-            remaining.to_vec()
++        2 => {
++            // Byte-run RLE (imageFormat=2). Same validity bound as FreeType:
++            // two bytes encode at most 255 pixels.
++            if total_bits > 1_000_000 || total_bits > 255 * ((remaining.len() + 1) / 2) {
++                return None;
++            }
++            decode_rle2_bitmap(remaining, x_size, y_size)
+         }
++        _ => return None,
+     };
+ 
+     Some(BitmapGlyph {
+@@ -3161,6 +3172,7 @@ pub fn parse_bitmap_glyph(data: &[u8], char_code: u32) -> Option<BitmapGlyph> {
+         x_size,
+         y_size,
+         set_width,
++        escapement,
+         image_data,
+     })
+ }
+@@ -3203,6 +3215,31 @@ fn decode_rle_bitmap(data: &[u8], width: u16, height: u16) -> Vec<u8> {
+     result
+ }
+ 
++/// Decode a byte-run bitmap (imageFormat 2): each BYTE is a run length,
++/// runs alternate background / foreground starting with background, and a
++/// zero-length run just switches colour (FreeType pfrsbit.c,
++/// pfr_bitwriter_decode_rle2). Output is contiguous packed bits, row-major.
++fn decode_rle2_bitmap(data: &[u8], width: u16, height: u16) -> Vec<u8> {
++    let total_bits = width as usize * height as usize;
++    let mut result = vec![0u8; (total_bits + 7) / 8];
++    let mut out_pos = 0usize;
++    let mut set = false;
++    for &run in data {
++        let end = (out_pos + run as usize).min(total_bits);
++        if set {
++            for bit in out_pos..end {
++                result[bit / 8] |= 1 << (7 - (bit % 8));
++            }
++        }
++        out_pos = end;
++        if out_pos >= total_bits {
++            break;
++        }
++        set = !set;
++    }
++    result
++}
++
+ // ========== Glyph Scoring ==========
+ 
+ /// Score a parsed glyph to determine quality
+@@ -3440,3 +3477,40 @@ pub fn parse_glyph(
+ 
+     best_glyph
+ }
++
++#[cfg(test)]
++mod bitmap_glyph_tests {
++    use super::*;
++
++    #[test]
++    fn rle2_image_is_decoded_as_byte_runs() {
++        // imageFormat 2 (RLE2), escapement none, size fmt 2 (byte each),
++        // position fmt 1 (byte each). 3x2 image; runs white 1, black 2,
++        // white 2, black 1 -> bits 011 001 (FreeType pfr_bitwriter_decode_rle2).
++        let prog = [0x89u8, 0x00, 0x00, 0x03, 0x02, 1, 2, 2, 1];
++        let g = parse_bitmap_glyph(&prog, 65).unwrap();
++        assert_eq!((g.x_size, g.y_size), (3, 2));
++        assert_eq!(g.image_data, vec![0b0110_0100]);
++    }
++
++    #[test]
++    fn rle2_runs_longer_than_a_nibble() {
++        // 20x1, white 3, black 17: needs byte runs (RLE1 caps at 15).
++        let prog = [0x89u8, 0x00, 0x00, 20, 1, 3, 17];
++        let g = parse_bitmap_glyph(&prog, 65).unwrap();
++        assert_eq!(g.image_data, vec![0b0001_1111, 0xff, 0xf0]);
++    }
++
++    #[test]
++    fn escapement_is_kept_in_256ths_of_a_pixel() {
++        // format 1: one signed byte of whole pixels (14 px).
++        let one = [0x14u8, 0x20, 0x6c, 0x0e, 0xff, 0xfc, 0x30, 0xc3, 0x0c, 0x30, 0xc3, 0x0c, 0x30];
++        assert_eq!(parse_bitmap_glyph(&one, 68).unwrap().escapement, Some(14 * 256));
++        // format 2: two bytes of 1/256 px (7.5 px = 0x0780).
++        let two = [0x24u8, 0x00, 0x11, 0x07, 0x80, 0x80];
++        assert_eq!(parse_bitmap_glyph(&two, 46).unwrap().escapement, Some(0x0780));
++        // format 0: none declared.
++        let none = [0x04u8, 0x00, 0x11, 0x80];
++        assert_eq!(parse_bitmap_glyph(&none, 46).unwrap().escapement, None);
++    }
++}
+diff --git a/vm-rust/src/director/chunks/pfr1/mod.rs b/vm-rust/src/director/chunks/pfr1/mod.rs
+index 7082b08..263bcd6 100644
+--- a/vm-rust/src/director/chunks/pfr1/mod.rs
++++ b/vm-rust/src/director/chunks/pfr1/mod.rs
+@@ -14,6 +14,7 @@ pub mod stroke_builder;
+ 
+ use log::debug;
+ use types::*;
++use std::collections::HashMap;
+ 
+ const PFR1_VERBOSE_LOGS: bool = false;
+ 
+@@ -395,6 +396,18 @@ pub fn parse_pfr1_font_with_target(data: &[u8], target_em_px: i32) -> Result<Pfr
+             gps_offset, gps_size, data.len()));
+     }
+ 
++    // Parse the bitmap character tables (BCTs) of every strike the physical
++    // font declares. Director renders pixel fonts (Habbo Volter) from these
++    // embedded strikes — small, crisp, hand-tuned — rather than from the
++    // outlines. Per FreeType (pfrsbit.c, pfr_slot_load_bitmap) a strike's BCT
++    // starts at `end of physical font record + strike.bct_offset`; entries are
++    // fixed-width `charCode + gpsSize + gpsOffset` (widths per the strike
++    // flags), and each entry's gpsOffset (relative to the GPS section) points
++    // at a bitmap glyph program. (The old code kept only the LAST strike and
++    // based its BCT on `gps - that strike's bctSize`, which for a two-strike
++    // font pointed into the GPS section and loaded garbage.)
++    load_bitmap_strikes(&mut font, data, phys_offset, gps_offset);
++
+     // Case-folding fallback: if a lowercase letter has no contours,
+     // copy the uppercase glyph (if available) to the lowercase slot.
+     // Shockwave renders uppercase glyphs for missing lowercase chars.
+@@ -415,70 +428,171 @@ pub fn parse_pfr1_font_with_target(data: &[u8], target_em_px: i32) -> Result<Pfr
+         }
+     }
+ 
+-    // Parse the bitmap character table (BCT) if the physical font declares a
+-    // strike. Director renders pixel fonts (Habbo Volter) from these embedded
+-    // strikes — small, crisp, hand-tuned — rather than from the outlines (which
+-    // are designed larger and render ~30% too big). The BCT sits immediately
+-    // before the GPS section; entries are fixed-width
+-    // `charCode + gpsSize + gpsOffset` (widths per the strike flags), and each
+-    // entry's gpsOffset (relative to the GPS section) points at a bitmap glyph.
+-    // The bitmap's advance comes from the matching outline char record's
+-    // set-width (the strike stores no escapement), which the rasterizer already
+-    // keeps when both an outline and a bitmap exist for a char.
+-    let has_strike = font.physical_font.has_bitmap_strike;
+-    let n_bmap = font.physical_font.n_bmap_chars as usize;
+-    let bct_size = font.physical_font.bct_size as i64;
+-    let bct_off = font.physical_font.bct_offset as i64;
+-    let bct_two_byte_cc = font.physical_font.bct_two_byte_char_code;
+-    let bct_two_byte_sz = font.physical_font.bct_two_byte_gps_size;
+-    let bct_three_byte_off = font.physical_font.bct_three_byte_gps_offset;
+-    if has_strike && n_bmap > 0 && bct_size > 0 {
+-        let bct_base = gps_offset as i64 - bct_size + bct_off;
+-        let char_bytes = if bct_two_byte_cc { 2 } else { 1 };
+-        let size_bytes = if bct_two_byte_sz { 2 } else { 1 };
+-        let off_bytes = if bct_three_byte_off { 3 } else { 2 };
++    // Classify pixel (rectilinear) vs smooth (curvy) from the parsed glyph
++    // geometry, so the renderer can route pixel fonts to the crisp atlas path
++    // and smooth fonts to sub-pixel outline composition.
++    font.classify_pixel_font();
++
++    Ok(font)
++}
++
++/// Load every declared strike into `font.bitmap_strikes`, dropping strikes
++/// that `strike_is_truncated` finds damaged, and mirror one strike into the
++/// legacy single-strike fields (`bitmap_glyphs`, `bmap_xppm/yppm`).
++fn load_bitmap_strikes(font: &mut Pfr1ParsedFont, data: &[u8], phys_offset: usize, gps_offset: usize) {
++    let specs = font.physical_font.bitmap_strikes.clone();
++    if specs.is_empty() {
++        return;
++    }
++    let font_bct_size = font.physical_font.font_bct_size as usize;
++    let record_end = font.physical_font.record_end;
++    // The BCTs follow the physical font record. Fall back to "they end where
++    // the GPS section starts" if the record end looks wrong.
++    let bct_base = if record_end > phys_offset && record_end + font_bct_size <= gps_offset {
++        record_end
++    } else {
++        gps_offset.saturating_sub(font_bct_size)
++    };
++    let drop_volter_700_wide = font.font_name.to_ascii_lowercase().contains("700");
++    let em = if font.target_em_px > 0 {
++        font.target_em_px as f32
++    } else {
++        font.physical_font.outline_resolution as f32
++    };
++
++    let mut kept: Vec<BitmapStrike> = Vec::new();
++    for spec in &specs {
++        let char_bytes = if spec.two_byte_char_code { 2 } else { 1 };
++        let size_bytes = if spec.two_byte_gps_size { 2 } else { 1 };
++        let off_bytes = if spec.three_byte_gps_offset { 3 } else { 2 };
+         let entry_bytes = char_bytes + size_bytes + off_bytes;
+-        let n = n_bmap;
+-        if bct_base >= 0 {
+-            let mut p = bct_base as usize;
+-            for _ in 0..n {
+-                if p + entry_bytes > data.len() {
+-                    break;
++        let mut glyphs = HashMap::new();
++        let mut p = bct_base + spec.bct_offset as usize;
++        for _ in 0..spec.n_chars {
++            if p + entry_bytes > data.len() {
++                break;
++            }
++            let mut cc = 0u32;
++            for _ in 0..char_bytes { cc = (cc << 8) | data[p] as u32; p += 1; }
++            let mut gsz = 0usize;
++            for _ in 0..size_bytes { gsz = (gsz << 8) | data[p] as usize; p += 1; }
++            let mut goff = 0usize;
++            for _ in 0..off_bytes { goff = (goff << 8) | data[p] as usize; p += 1; }
++            let gabs = gps_offset + goff;
++            // Drop degenerate bitmap strikes so they fall back to the vector
++            // outline (rendered crisp via the pixel-font threshold). In
++            // Volter-Bold (Volter_700) the widest glyphs — W (87), w (119),
++            // M (77), m (109) — decode to garbage / blocky strikes that don't
++            // match Director's rendering; Shockwave uses the outline for them.
++            // (Originally only W + m were dropped, so the lowercase 'w' in
++            // Origins' "Create Your Own Habbo" registration heading kept its
++            // garbage strike.) The other 700 strikes (and all regular 400
++            // strikes) are correct and kept, so the baseline anchor still
++            // reads good strike caps.
++            let drop_degenerate_strike = matches!(cc, 87 | 119 | 77 | 109) && drop_volter_700_wide;
++            if !drop_degenerate_strike && cc <= 0xFF && gsz > 0 && gabs + gsz <= data.len() {
++                if let Some(bmp) = glyph::parse_bitmap_glyph(&data[gabs..gabs + gsz], cc) {
++                    glyphs.insert(cc as u8, bmp);
+                 }
+-                let mut cc = 0u32;
+-                for _ in 0..char_bytes { cc = (cc << 8) | data[p] as u32; p += 1; }
+-                let mut gsz = 0usize;
+-                for _ in 0..size_bytes { gsz = (gsz << 8) | data[p] as usize; p += 1; }
+-                let mut goff = 0usize;
+-                for _ in 0..off_bytes { goff = (goff << 8) | data[p] as usize; p += 1; }
+-                let gabs = gps_offset + goff;
+-                // Drop degenerate bitmap strikes so they fall back to the vector
+-                // outline (rendered crisp via the pixel-font threshold). In
+-                // Volter-Bold (Volter_700) the widest glyphs — W (87), w (119),
+-                // M (77), m (109) — decode to garbage / blocky strikes that don't
+-                // match Director's rendering; Shockwave uses the outline for them.
+-                // (Originally only W + m were dropped, so the lowercase 'w' in
+-                // Origins' "Create Your Own Habbo" registration heading kept its
+-                // garbage strike.) The other 700 strikes (and all regular 400
+-                // strikes) are correct and kept, so the baseline anchor still
+-                // reads good strike caps.
+-                let drop_degenerate_strike = matches!(cc, 87 | 119 | 77 | 109)
+-                    && font.font_name.to_ascii_lowercase().contains("700");
+-                if !drop_degenerate_strike && cc <= 0xFF && gsz > 0 && gabs + gsz <= data.len() {
+-                    if let Some(bmp) = glyph::parse_bitmap_glyph(&data[gabs..gabs + gsz], cc) {
+-                        font.bitmap_glyphs.insert(cc as u8, bmp);
+-                    }
++            }
++        }
++
++        // Compare the strike with the outlines at its ppm.
++        let ppm = spec.yppm as f32;
++        let mut samples: Vec<(&BitmapGlyph, OutlinePx)> = Vec::new();
++        for (cc, bmp) in &glyphs {
++            let Some(outline) = font.glyphs.get(cc) else { continue };
++            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
++            for contour in &outline.contours {
++                for cmd in &contour.commands {
++                    x0 = x0.min(cmd.x); x1 = x1.max(cmd.x);
++                    y0 = y0.min(cmd.y); y1 = y1.max(cmd.y);
+                 }
+             }
++            if x0 >= x1 || y0 >= y1 || em <= 0.0 {
++                continue;
++            }
++            let s = ppm / em;
++            samples.push((bmp, OutlinePx {
++                width: (x1 - x0) * s,
++                height: (y1 - y0) * s,
++                advance: outline.set_width * s,
++            }));
++        }
++        let truncated = strike_is_truncated(&samples);
++        log(&format!(
++            "  Strike {}x{} ppm: {} bitmap glyphs, {} compared with outlines{}",
++            spec.xppm, spec.yppm, glyphs.len(), samples.len(),
++            if truncated { " -> DROPPED (bitmaps are cropped, smaller than their own escapement implies)" } else { "" }
++        ));
++        drop(samples);
++        if !truncated && !glyphs.is_empty() {
++            kept.push(BitmapStrike { xppm: spec.xppm, yppm: spec.yppm, glyphs });
+         }
+     }
+ 
+-    // Classify pixel (rectilinear) vs smooth (curvy) from the parsed glyph
+-    // geometry, so the renderer can route pixel fonts to the crisp atlas path
+-    // and smooth fonts to sub-pixel outline composition.
+-    font.classify_pixel_font();
++    // Legacy single-strike view: the strike with the most glyphs (the last
++    // one on a tie, as before); the coverage rule uses the SMALLEST kept ppm.
++    let phys = &mut font.physical_font;
++    phys.bmap_xppm = 0;
++    phys.bmap_yppm = 0;
++    if let Some(primary) = kept.iter().rev().max_by_key(|s| s.glyphs.len()) {
++        font.bitmap_glyphs = primary.glyphs.clone();
++    }
++    if let Some(smallest) = kept.iter().min_by_key(|s| s.yppm) {
++        phys.bmap_xppm = smallest.xppm;
++        phys.bmap_yppm = smallest.yppm;
++    }
++    font.bitmap_strikes = kept;
++}
+ 
+-    Ok(font)
++/// Size of an outline glyph's ink box and its advance, in pixels at a
++/// strike's ppm.
++#[derive(Debug, Clone, Copy)]
++pub struct OutlinePx {
++    pub width: f32,
++    pub height: f32,
++    pub advance: f32,
++}
++
++/// Whether a bitmap strike is damaged and must not be drawn.
++///
++/// Some Director-made PFRs (UniversalEight in Vigilance 1.0, 36 ppm) carry a
++/// strike whose glyphs declare the SAME escapement as the outline at that
++/// ppm — so the strike claims to be the outline's own rendering at this size
++/// — while their bitmaps are only the top-left crop of it ('D' 6x12 instead
++/// of 10x16). Drawing them garbles text ("DRUNKNNESS" -> "LFLPKPPESS"), and
++/// FreeType would draw the same crops: the damage is in the file.
++///
++/// Rule, over glyphs that have both a bitmap and an outline: if most of them
++/// declare an escapement, at least 3/4 of those escapements match the outline
++/// advance (±1 px), yet fewer than half of the bitmap boxes match the outline
++/// box (±1 px), the strike is truncated. Strikes that declare no escapements
++/// (hand-tuned strikes such as Volter, whose outline is drawn larger) are
++/// never rejected. Measured: UniversalEight 18 ppm 163/165 boxes match,
++/// Geneva 12 ppm 142/174, UniversalEight 36 ppm 6/161.
++pub fn strike_is_truncated(samples: &[(&BitmapGlyph, OutlinePx)]) -> bool {
++    const TOL: f32 = 1.01;
++    let mut n = 0usize;
++    let mut box_ok = 0usize;
++    let mut n_esc = 0usize;
++    let mut esc_ok = 0usize;
++    for (bmp, o) in samples {
++        if bmp.x_size == 0 || bmp.y_size == 0 {
++            continue;
++        }
++        n += 1;
++        if (bmp.x_size as f32 - o.width).abs() <= TOL && (bmp.y_size as f32 - o.height).abs() <= TOL {
++            box_ok += 1;
++        }
++        if let Some(esc) = bmp.escapement {
++            n_esc += 1;
++            if (esc as f32 / 256.0 - o.advance).abs() <= TOL {
++                esc_ok += 1;
++            }
++        }
++    }
++    n >= 4 && n_esc * 2 > n && esc_ok * 4 >= n_esc * 3 && box_ok * 2 < n
+ }
+ 
+ /// Extract font name from PFR data by scanning for readable strings
+@@ -507,3 +621,62 @@ fn extract_font_name(data: &[u8]) -> Option<String> {
+     }
+     None
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::HashMap;
++
++    // Real bitmap glyph programs for 'D' from "UniversalEight_400_000"
++    // (embedded in Vigilance 1.0). The 18-ppm one is a complete 5x8 glyph;
++    // the 36-ppm one declares 6x12 although the glyph (and its own 14 px
++    // escapement) is 10x16 at 36 ppm: it holds only the top-left crop.
++    const D_18PPM: [u8; 9] = [0x14, 0x10, 0x58, 0x07, 0xf4, 0x63, 0x18, 0xc6, 0x3e];
++    const D_36PPM: [u8; 13] = [
++        0x14, 0x20, 0x6c, 0x0e, 0xff, 0xfc, 0x30, 0xc3, 0x0c, 0x30, 0xc3, 0x0c, 0x30,
++    ];
++
++    fn samples(g: &BitmapGlyph, o: OutlinePx, n: usize) -> Vec<(&BitmapGlyph, OutlinePx)> {
++        (0..n).map(|_| (g, o)).collect()
++    }
++
++    #[test]
++    fn truncated_36ppm_strike_is_rejected() {
++        let d36 = glyph::parse_bitmap_glyph(&D_36PPM, 68).unwrap();
++        assert_eq!((d36.x_size, d36.y_size), (6, 12));
++        let outline = OutlinePx { width: 10.0, height: 16.0, advance: 14.0 };
++        assert!(strike_is_truncated(&samples(&d36, outline, 10)));
++    }
++
++    #[test]
++    fn complete_18ppm_strike_is_kept() {
++        let d18 = glyph::parse_bitmap_glyph(&D_18PPM, 68).unwrap();
++        assert_eq!((d18.x_size, d18.y_size), (5, 8));
++        let outline = OutlinePx { width: 5.0, height: 8.0, advance: 7.0 };
++        assert!(!strike_is_truncated(&samples(&d18, outline, 10)));
++    }
++
++    #[test]
++    fn strike_without_escapements_is_kept_even_if_smaller_than_outline() {
++        // Volter-like: hand-tuned strike, no escapements, outline ~30% larger.
++        let g = BitmapGlyph {
++            char_code: 65, image_format: 0, x_pos: 0, y_pos: 0, x_size: 5, y_size: 7,
++            set_width: 0, escapement: None, image_data: vec![0xff; 5],
++        };
++        let outline = OutlinePx { width: 6.5, height: 9.1, advance: 7.0 };
++        assert!(!strike_is_truncated(&samples(&g, outline, 10)));
++    }
++
++    #[test]
++    fn strike_for_size_prefers_exact_ppm_then_one_pixel() {
++        let mut f = Pfr1ParsedFont::new();
++        for ppm in [18u16, 36] {
++            f.bitmap_strikes.push(BitmapStrike { xppm: ppm, yppm: ppm, glyphs: HashMap::new() });
++        }
++        assert_eq!(f.strike_for_size(36).map(|s| s.yppm), Some(36));
++        assert_eq!(f.strike_for_size(18).map(|s| s.yppm), Some(18));
++        assert_eq!(f.strike_for_size(19).map(|s| s.yppm), Some(18));
++        assert_eq!(f.strike_for_size(35).map(|s| s.yppm), Some(36));
++        assert_eq!(f.strike_for_size(27).map(|s| s.yppm), None);
++    }
++}
+diff --git a/vm-rust/src/director/chunks/pfr1/physical.rs b/vm-rust/src/director/chunks/pfr1/physical.rs
+index 1bbd0f6..7d2e008 100644
+--- a/vm-rust/src/director/chunks/pfr1/physical.rs
++++ b/vm-rust/src/director/chunks/pfr1/physical.rs
+@@ -1,7 +1,7 @@
+ /// Physical Font Section Parser + Delta-encoded Character Records
+ 
+ use super::bit_reader::PfrBitReader;
+-use super::types::{PhysicalFontRecord, CharacterRecord};
++use super::types::{BitmapStrikeSpec, PhysicalFontRecord, CharacterRecord};
+ 
+ /// Parse the physical font section
+ pub fn parse_physical_font(
+@@ -77,8 +77,11 @@ pub fn parse_physical_font(
+ 
+             match item_type {
+                 1 => {
+-                    // Bitmap section specification
+-                    let _font_bct_size = reader.read_i24();
++                    // Bitmap section specification (FreeType pfrload.c,
++                    // pfr_extra_item_load_bitmap_info): fontBctSize, flags,
++                    // nBitmapSizes, then one record per strike.
++                    let font_bct_size = reader.read_i24();
++                    record.font_bct_size = font_bct_size.max(0) as u32;
+                     let _zeros = reader.read_bits(3);
+                     let two_byte_n_bmap_chars = reader.read_bit();
+                     let three_byte_bct_offset = reader.read_bit();
+@@ -126,8 +129,20 @@ pub fn parse_physical_font(
+                             reader.read_bits(8)
+                         };
+ 
++                        // Keep every strike: a font may carry several sizes
++                        // (UniversalEight: 18 and 36 ppm), each with its own
++                        // BCT at `record_end + bct_offset`.
++                        record.bitmap_strikes.push(BitmapStrikeSpec {
++                            xppm: xppm as u16,
++                            yppm: yppm as u16,
++                            bct_size,
++                            bct_offset,
++                            n_chars: n_bmap_chars,
++                            three_byte_gps_offset,
++                            two_byte_gps_size,
++                            two_byte_char_code,
++                        });
+                         record.bitmap_size_table_offset = bct_offset;
+-                        // Store the (single) strike spec so the GPS parser can load the BCT.
+                         record.has_bitmap_strike = true;
+                         record.bct_offset = bct_offset;
+                         record.bct_size = bct_size;
+@@ -260,6 +275,7 @@ pub fn parse_physical_font(
+ 
+     // PFR1 delta-encoded character records
+     parse_character_records_pfr1(&mut reader, &mut record, n_characters, proportional_escapement);
++    record.record_end = reader.position();
+ 
+     Ok(record)
+ }
+@@ -515,3 +531,47 @@ fn parse_private_records_from_aux_data(aux_data: &[u8], record: &mut PhysicalFon
+     if v6 { record.private_flags_492 |= 1; }
+     if !v7 { record.private_flags_492 |= 2; }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A minimal physical font record with one extra item and no chars.
++    fn record_with_extra_item(item_type: u8, payload: &[u8]) -> Vec<u8> {
++        let mut d = vec![0x00, 0x01]; // fontRefNumber
++        d.extend_from_slice(&[0x03, 0xe8, 0x03, 0xe8]); // outline/metrics res 1000
++        d.extend_from_slice(&[0, 0, 0, 0, 0x03, 0xe8, 0x03, 0xe8]); // bbox
++        d.push(0x86); // extra items present, proportional, 2-byte char codes
++        d.push(1); // one extra item
++        d.push(payload.len() as u8);
++        d.push(item_type);
++        d.extend_from_slice(payload);
++        d.extend_from_slice(&[0, 0, 0]); // nAuxBytes
++        d.extend_from_slice(&[0, 0, 0]); // nBlueValues, blueFuzz, blueScale
++        d.extend_from_slice(&[0, 0, 0, 0]); // stdVW, stdHW
++        d.extend_from_slice(&[0, 0]); // nCharacters
++        d
++    }
++
++    #[test]
++    fn every_declared_strike_is_kept() {
++        // Bitmap-info extra item of "UniversalEight_400_000" (Vigilance 1.0):
++        // fontBctSize 2250, two strikes (18 and 36 ppm), 225 chars each, the
++        // second BCT 1125 bytes after the first.
++        let item = [
++            0x00, 0x08, 0xca, 0x00, 0x02, 0x12, 0x12, 0x01, 0x04, 0x65, 0x00, 0x00, 0xe1,
++            0x24, 0x24, 0x01, 0x04, 0x65, 0x04, 0x65, 0xe1,
++        ];
++        let data = record_with_extra_item(1, &item);
++        let r = parse_physical_font(&data, 0, data.len(), 0).unwrap();
++        assert_eq!(r.font_bct_size, 2250);
++        let got: Vec<(u16, u32, u32, u32)> = r
++            .bitmap_strikes
++            .iter()
++            .map(|s| (s.yppm, s.bct_offset, s.bct_size, s.n_chars))
++            .collect();
++        assert_eq!(got, vec![(18, 0, 1125, 225), (36, 1125, 1125, 225)]);
++        assert!(r.bitmap_strikes.iter().all(|s| s.two_byte_char_code && !s.two_byte_gps_size));
++        assert_eq!(r.record_end, data.len());
++    }
++}
+diff --git a/vm-rust/src/director/chunks/pfr1/rasterizer.rs b/vm-rust/src/director/chunks/pfr1/rasterizer.rs
+index 9d6ab3e..2bec198 100644
+--- a/vm-rust/src/director/chunks/pfr1/rasterizer.rs
++++ b/vm-rust/src/director/chunks/pfr1/rasterizer.rs
+@@ -531,9 +531,12 @@ pub fn rasterize_pfr1_font_with_options(
+     // correctly. Verified against Shockwave + FontinatorFINAL: Volter 'H' at
+     // 18px is 14px caps (outline), the strike gives 7px. At the native 9px the
+     // strike and the outline agree (so 9px text is unchanged / still crisp).
+-    // Strikeless fonts (bmap_yppm==0) always use outlines.
+-    let use_strikes = phys.bmap_yppm > 0
+-        && (target_height as i32 - phys.bmap_yppm as i32).abs() <= 1;
++    // Strikeless fonts always use outlines. A font may carry several strikes
++    // (UniversalEight: 18 and 36 ppm); pick the one for this size.
++    let empty_strike = std::collections::HashMap::new();
++    let selected_strike = parsed_font.strike_for_size(target_height);
++    let use_strikes = selected_strike.is_some();
++    let strike_glyphs = selected_strike.map(|s| &s.glyphs).unwrap_or(&empty_strike);
+ 
+     let outline_res = phys.outline_resolution as f32;
+     let target_em_px = parsed_font.target_em_px as f32;
+@@ -800,7 +803,7 @@ pub fn rasterize_pfr1_font_with_options(
+             use crate::player::font::{get_glyph_preference, GlyphPreference};
+             get_glyph_preference() == GlyphPreference::Outline
+         };
+-        if !prefer_outline && use_strikes && parsed_font.bitmap_glyphs.contains_key(&char_code) {
++        if !prefer_outline && use_strikes && strike_glyphs.contains_key(&char_code) {
+             continue;
+         }
+ 
+@@ -1006,7 +1009,7 @@ pub fn rasterize_pfr1_font_with_options(
+         use crate::player::font::{get_glyph_preference, GlyphPreference};
+         get_glyph_preference() == GlyphPreference::Outline
+     };
+-    for (&char_code, bmp_glyph) in &parsed_font.bitmap_glyphs {
++    for (&char_code, bmp_glyph) in strike_glyphs {
+         if skip_bitmap_glyphs || !use_strikes { continue; }
+         let has_outline = parsed_font.glyphs.contains_key(&char_code);
+         if has_outline {
+@@ -1060,7 +1063,10 @@ pub fn rasterize_pfr1_font_with_options(
+ 
+         // Only set char_widths from bitmap if outline didn't already provide them
+         if !has_outline {
+-            let bmp_adv = if outline_res > 0.0 {
++            // A declared escapement is in 1/256 px at the strike's ppm.
++            let bmp_adv = if let Some(esc) = bmp_glyph.escapement {
++                ((esc as f32 / 256.0).round().max(1.0)) as u16
++            } else if outline_res > 0.0 {
+                 let advance_f = bmp_glyph.set_width as f32 * target_height as f32 / outline_res;
+                 advance_f.round().max(if bmp_glyph.set_width > 0 { 1.0 } else { 0.0 }) as u16
+             } else {
+diff --git a/vm-rust/src/director/chunks/pfr1/types.rs b/vm-rust/src/director/chunks/pfr1/types.rs
+index f62d9c1..60b15d3 100644
+--- a/vm-rust/src/director/chunks/pfr1/types.rs
++++ b/vm-rust/src/director/chunks/pfr1/types.rs
+@@ -143,9 +143,36 @@ pub struct BitmapGlyph {
+     pub x_size: u16,
+     pub y_size: u16,
+     pub set_width: u16,
++    /// Escapement declared by the bitmap glyph, in 1/256 pixel (FreeType
++    /// `pfr_load_bitmap_metrics`: format 1 is a whole-pixel byte, formats 2
++    /// and 3 are 1/256 px). `None` when the glyph declares none.
++    pub escapement: Option<i32>,
+     pub image_data: Vec<u8>,
+ }
+ 
++/// One bitmap strike as declared in the physical font's bitmap-info extra
++/// item (type 1). A font may declare several (e.g. 18 and 36 ppm).
++#[derive(Debug, Clone, PartialEq)]
++pub struct BitmapStrikeSpec {
++    pub xppm: u16,
++    pub yppm: u16,
++    pub bct_size: u32,
++    /// Offset of this strike's BCT from the end of the physical font record.
++    pub bct_offset: u32,
++    pub n_chars: u32,
++    pub three_byte_gps_offset: bool,
++    pub two_byte_gps_size: bool,
++    pub two_byte_char_code: bool,
++}
++
++/// The glyphs loaded from one bitmap strike.
++#[derive(Debug, Clone)]
++pub struct BitmapStrike {
++    pub xppm: u16,
++    pub yppm: u16,
++    pub glyphs: HashMap<u8, BitmapGlyph>,
++}
++
+ // ========== Font Structure Types ==========
+ 
+ #[derive(Debug, Clone)]
+@@ -236,7 +263,15 @@ pub struct PhysicalFontRecord {
+     pub extra_type5_line_spacing: i16,
+     pub extra_type5_word39: i16,
+     pub two_byte_char_code: bool,
+-    // Bitmap strike (extra item type 1, nBitmapSizes>0). Single strike supported.
++    // Bitmap strikes (extra item type 1, nBitmapSizes>0), in declaration order.
++    pub bitmap_strikes: Vec<BitmapStrikeSpec>,
++    /// Total size of all BCTs (fontBctSize).
++    pub font_bct_size: u32,
++    /// Byte offset just past the physical font record; the BCTs start here
++    /// (FreeType `phy_font->bct_offset`).
++    pub record_end: usize,
++    // Legacy single-strike view: the strike whose glyphs are in
++    // `Pfr1ParsedFont::bitmap_glyphs` (bmap_yppm = 0 when none is kept).
+     pub has_bitmap_strike: bool,
+     pub bct_offset: u32,
+     pub bct_size: u32,
+@@ -292,6 +327,9 @@ impl PhysicalFontRecord {
+             extra_type5_line_spacing: 0,
+             extra_type5_word39: 0,
+             two_byte_char_code: false,
++            bitmap_strikes: Vec::new(),
++            font_bct_size: 0,
++            record_end: 0,
+             has_bitmap_strike: false,
+             bct_offset: 0,
+             bct_size: 0,
+@@ -395,6 +433,9 @@ pub struct Pfr1ParsedFont {
+     pub physical_font: PhysicalFontRecord,
+     pub glyphs: HashMap<u8, OutlineGlyph>,
+     pub bitmap_glyphs: HashMap<u8, BitmapGlyph>,
++    /// Every usable bitmap strike, each with its own glyphs. `bitmap_glyphs`
++    /// mirrors one of them for callers that only ask whether strikes exist.
++    pub bitmap_strikes: Vec<BitmapStrike>,
+     pub gps_section_offset: u32,
+     pub is_pfr1: bool,
+     pub pfr_black_pixel: bool,
+@@ -417,6 +458,7 @@ impl Pfr1ParsedFont {
+             physical_font: PhysicalFontRecord::new(),
+             glyphs: HashMap::new(),
+             bitmap_glyphs: HashMap::new(),
++            bitmap_strikes: Vec::new(),
+             gps_section_offset: 0,
+             is_pfr1: true,
+             pfr_black_pixel: false,
+@@ -431,6 +473,22 @@ impl Pfr1ParsedFont {
+     /// straight edges are horizontal/vertical. Smooth fonts (Verdana/Arial) are
+     /// curve-heavy (34–68%); a diagonal display font (Tiki) has few curves but
+     /// mostly diagonal edges — both correctly classified as NOT pixel.
++    /// The bitmap strike to draw `target_height`-pixel text with: an exact
++    /// ppm match first, else one within 1 px (rounding). Strikes do not
++    /// scale, so any other size renders from the outlines.
++    pub fn strike_for_size(&self, target_height: usize) -> Option<&BitmapStrike> {
++        let t = target_height as i32;
++        self.bitmap_strikes
++            .iter()
++            .find(|s| s.yppm as i32 == t)
++            .or_else(|| {
++                self.bitmap_strikes
++                    .iter()
++                    .filter(|s| s.yppm > 0 && (s.yppm as i32 - t).abs() <= 1)
++                    .min_by_key(|s| (s.yppm as i32 - t).abs())
++            })
++    }
++
+     pub fn classify_pixel_font(&mut self) {
+         let mut curves: u64 = 0;
+         let mut lines: u64 = 0;

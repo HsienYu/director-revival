@@ -82,22 +82,22 @@ fn images_and_non_images_are_told_apart_by_content() {
     // a raw 2352-byte-sector CD image (.bin): CD001 at 16 * 2352 + 25
     let mut bin = vec![0u8; 16 * 2352 + 64];
     bin[16 * 2352 + 25..16 * 2352 + 30].copy_from_slice(b"CD001");
-    assert!(matches!(
+    assert_eq!(
         disc::detect(&write(&dir, "x.bin", &bin)).unwrap(),
-        DiscKind::Unsupported(_)
-    ));
+        DiscKind::RawCd
+    );
     // StuffIt archives
     let mut sit = b"SIT!\0\0\0\0\0\0rLau".to_vec();
     sit.resize(256, 0);
     assert!(matches!(
         disc::detect(&write(&dir, "a.sit", &sit)).unwrap(),
-        DiscKind::Unsupported(_)
+        DiscKind::Archive(_)
     ));
     let mut sit5 = b"StuffIt (c)1997-2001 Aladdin Systems".to_vec();
     sit5.resize(256, 0);
     assert!(matches!(
         disc::detect(&write(&dir, "b.sit", &sit5)).unwrap(),
-        DiscKind::Unsupported(_)
+        DiscKind::Archive(_)
     ));
     // a Director movie is not a disc
     assert_eq!(

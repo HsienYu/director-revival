@@ -562,3 +562,33 @@ fn export_explains_a_toast_burn_project() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("Toast burn project"), "{err}");
 }
+
+#[test]
+fn export_expands_a_stuffit_archive() {
+    let Some(sit) = sample("Multilingue/Le_Papillon.sit") else {
+        return;
+    };
+    if !std::path::Path::new("/opt/homebrew/bin/unar").is_file()
+        && !std::path::Path::new("/usr/local/bin/unar").is_file()
+    {
+        if std::env::var("REVIVAL_REQUIRE_SAMPLES").as_deref() == Ok("1") {
+            panic!("unar not found (brew install unar)");
+        }
+        eprintln!("SKIP: unar not found");
+        return;
+    }
+    let out = tempdir("sit");
+    let o = revival(&[
+        s("export"),
+        sit.as_os_str(),
+        s("-o"),
+        out.as_os_str(),
+        s("--no-video"),
+        s("--no-lingo"),
+    ]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = String::from_utf8_lossy(&o.stdout);
+    assert!(text.contains("Le_Papillon"), "{text}");
+    assert!(out.join("index.html").is_file());
+    std::fs::remove_dir_all(&out).ok();
+}

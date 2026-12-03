@@ -305,11 +305,19 @@ fn real_project_site() {
     let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/vendor");
     let polyfill = std::fs::read(ui.join("dirplayer-polyfill.js")).unwrap();
     let license = std::fs::read(ui.join("LICENSE-dirplayer")).unwrap();
-    let assets = Assets { polyfill: &polyfill, license: &license };
+    let assets = Assets {
+        polyfill: &polyfill,
+        license: &license,
+    };
     let play = export.join("play");
-    let site = revival_app::site::build_with_play(&export, "Le Papillon", &[], Some(&play), &assets).unwrap();
+    let site =
+        revival_app::site::build_with_play(&export, "Le Papillon", &[], Some(&play), &assets)
+            .unwrap();
     let port = revival_app::preview::start(&site).unwrap();
     eprintln!("preview at http://127.0.0.1:{port}/");
-    let secs: u64 = std::env::var("REVIVAL_SITE_HOLD").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let secs: u64 = std::env::var("REVIVAL_SITE_HOLD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     std::thread::sleep(std::time::Duration::from_secs(secs));
 }

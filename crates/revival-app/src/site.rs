@@ -43,6 +43,10 @@ const DIRPLAYER_PATCHES: &[(&str, &str)] = &[
         "0006-text-fonts.patch",
         include_str!("../../../patches/dirplayer/0006-text-fonts.patch"),
     ),
+    (
+        "0007-pfr-bitmap-strikes.patch",
+        include_str!("../../../patches/dirplayer/0007-pfr-bitmap-strikes.patch"),
+    ),
 ];
 
 /// Files the site needs from the app bundle.
@@ -272,7 +276,8 @@ It was built from that commit with scripts/build_dirplayer.sh of Director Reviva
 the changes in dirplayer-patches/ applied in order (page-set Fit, Fill and 1:1;\n\
 QuickTime video members; castLib of an unknown name gives VOID; linked\n\
 sound files; sound playlist loops and start times;\n\
-embedded fonts at small sizes, system fonts and Mac Roman text).\n\
+embedded fonts at small sizes, system fonts and Mac Roman text;\n\
+PFR bitmap strikes).\n\
 \nThe movies in movie/ belong to their authors.\n"
             ),
         )?;

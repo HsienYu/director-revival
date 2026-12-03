@@ -21,7 +21,6 @@ use crate::text::for_terminal;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
@@ -45,28 +44,7 @@ pub struct Decompiler {
 }
 
 /// A work directory removed when dropped.
-pub(crate) struct WorkDir(pub(crate) PathBuf);
-
-impl WorkDir {
-    pub(crate) fn new() -> Result<Self> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("revival-pr-{}-{n}-{nanos}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        // canonical form: the sandbox matches real paths (/var -> /private/var)
-        Ok(WorkDir(dir.canonicalize()?))
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+pub(crate) use crate::scratch::Scratch as WorkDir;
 
 fn sbpl_string(p: &Path) -> String {
     format!(
@@ -277,7 +255,7 @@ impl Decompiler {
                 binary.display()
             )));
         }
-        let work = WorkDir::new()?;
+        let work = WorkDir::new("revival-pr")?;
         let (inbox, out) = (work.0.join("in"), work.0.join("out"));
         std::fs::create_dir(&inbox)?;
         std::fs::create_dir(&out)?;
@@ -301,12 +279,9 @@ impl Decompiler {
             shell_for_tests: self.shell_for_tests,
             tool: "ProjectorRays",
             input,
+            watch: None,
         })?;
-        let mut copy = Copy {
-            written: Vec::new(),
-            bytes: 0,
-            limit: self.output_limit,
-        };
+        let mut copy = Copy::new("decompiler", self.output_limit, MAX_OUTPUT_FILES);
         copy.tree(&out, dest)?;
         Ok(copy.written)
     }
@@ -325,6 +300,55 @@ pub(crate) struct Run<'r> {
     pub tool: &'r str,
     /// The file being processed, for messages.
     pub input: &'r Path,
+    /// Kill the tool once this folder grows past a budget.
+    pub watch: Option<Watch<'r>>,
+}
+
+/// An output budget enforced while a tool runs.
+pub(crate) struct Watch<'r> {
+    pub dir: &'r Path,
+    pub bytes: u64,
+    /// Files and folders.
+    pub entries: usize,
+}
+
+/// How often a watched folder is measured.
+const WATCH_EVERY: Duration = Duration::from_millis(200);
+
+/// Is the tree under `dir` within `bytes` and `entries`? Symlinks are not
+/// followed; the walk stops as soon as a limit is passed.
+fn within(dir: &Path, bytes: u64, entries: usize) -> bool {
+    let (mut total, mut count) = (0u64, 0usize);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(list) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in list.flatten() {
+            count += 1;
+            if let Ok(m) = std::fs::symlink_metadata(e.path()) {
+                if m.is_dir() {
+                    stack.push(e.path());
+                } else {
+                    total = total.saturating_add(m.len());
+                }
+            }
+            if count > entries || total > bytes {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Kill the process group led by `child`, then the child itself.
+fn kill_group(child: &mut std::process::Child) {
+    let _ = Command::new("/bin/kill")
+        .arg("-KILL")
+        .arg(format!("-{}", child.id()))
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Run `r.binary` under `sandbox-exec` with the deny-by-default profile, in
@@ -385,23 +409,34 @@ pub(crate) fn run_sandboxed(r: &Run) -> Result<()> {
             .map(|s| Box::new(s) as Box<dyn Read + Send>),
     );
     let start = Instant::now();
+    let mut measured = start;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if start.elapsed() > r.timeout {
             // kill the whole process group, including anything it spawned
-            let _ = Command::new("/bin/kill")
-                .arg("-KILL")
-                .arg(format!("-{}", child.id()))
-                .status();
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_group(&mut child);
             return Err(Error::Tool(format!(
                 "timed out after {:?} on {}",
                 r.timeout,
                 r.input.display()
             )));
+        }
+        if let Some(w) = &r.watch
+            && measured.elapsed() >= WATCH_EVERY
+        {
+            measured = Instant::now();
+            if !within(w.dir, w.bytes, w.entries) {
+                kill_group(&mut child);
+                return Err(Error::Tool(format!(
+                    "{} output exceeds the limit ({} bytes, {} files) on {}",
+                    r.tool,
+                    w.bytes,
+                    w.entries,
+                    r.input.display()
+                )));
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -422,32 +457,102 @@ pub(crate) fn run_sandboxed(r: &Run) -> Result<()> {
     Ok(())
 }
 
+/// Deepest folder nesting copied out.
+const MAX_COPY_DEPTH: usize = 64;
+
+/// AppleDouble header: a resource fork or Finder info written beside a
+/// file (`._name`, `name.rsrc`), not a file of its own.
+const APPLE_DOUBLE: [u8; 4] = [0x00, 0x05, 0x16, 0x07];
+
 /// Copy regular files out of the work directory within a budget, sanitising
 /// every path component and never following symlinks or overwriting files.
-struct Copy {
-    written: Vec<PathBuf>,
+pub(crate) struct Copy {
+    pub(crate) written: Vec<PathBuf>,
     bytes: u64,
     limit: u64,
+    max_files: usize,
+    /// Name in messages.
+    what: &'static str,
+    /// For archives: skip AppleDouble sidecars and `__MACOSX`, and give a
+    /// name that collides after sanitising a numbered suffix instead of
+    /// failing.
+    archive: bool,
+    /// The budget was exceeded (the error that follows is not the input's
+    /// fault alone).
+    pub(crate) over_budget: bool,
 }
 
 impl Copy {
-    fn tree(&mut self, src: &Path, dest: &Path) -> Result<()> {
+    pub(crate) fn new(what: &'static str, limit: u64, max_files: usize) -> Self {
+        Copy {
+            written: Vec::new(),
+            bytes: 0,
+            limit,
+            max_files,
+            what,
+            archive: false,
+            over_budget: false,
+        }
+    }
+
+    pub(crate) fn for_archive(mut self) -> Self {
+        self.archive = true;
+        self
+    }
+
+    /// Bytes and files still allowed.
+    pub(crate) fn remaining(&self) -> (u64, usize) {
+        (
+            self.limit.saturating_sub(self.bytes),
+            self.max_files.saturating_sub(self.written.len()),
+        )
+    }
+
+    pub(crate) fn tree(&mut self, src: &Path, dest: &Path) -> Result<()> {
+        self.tree_at(src, dest, 0)
+    }
+
+    fn exceeded(&mut self) -> Error {
+        self.over_budget = true;
+        Error::Tool(format!(
+            "{} output exceeds the limit ({} bytes, {} files)",
+            self.what, self.limit, self.max_files
+        ))
+    }
+
+    fn tree_at(&mut self, src: &Path, dest: &Path, depth: usize) -> Result<()> {
+        if depth > MAX_COPY_DEPTH {
+            return Err(Error::Tool(format!(
+                "{} output is nested more than {MAX_COPY_DEPTH} folders deep",
+                self.what
+            )));
+        }
         let mut entries: Vec<_> = std::fs::read_dir(src)?.filter_map(|e| e.ok()).collect();
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let meta = std::fs::symlink_metadata(e.path())?;
-            let target = dest.join(safe_file_stem(&e.file_name().to_string_lossy()));
+            let raw_name = e.file_name();
+            if self.archive && meta.is_dir() && raw_name == "__MACOSX" {
+                continue;
+            }
+            let mut target = dest.join(safe_file_stem(&raw_name.to_string_lossy()));
             if meta.is_dir() {
-                self.tree(&e.path(), &target)?;
+                if self.archive && target.exists() && !target.is_dir() {
+                    target = unused(&target)?;
+                }
+                self.tree_at(&e.path(), &target, depth + 1)?;
             } else if meta.is_file() {
+                if self.archive && is_apple_double(&e.path()) {
+                    continue;
+                }
                 self.bytes = self.bytes.saturating_add(meta.len());
-                if self.bytes > self.limit || self.written.len() >= MAX_OUTPUT_FILES {
-                    return Err(Error::Tool(format!(
-                        "decompiler output exceeds the limit ({} bytes, {MAX_OUTPUT_FILES} files)",
-                        self.limit
-                    )));
+                if self.bytes > self.limit || self.written.len() >= self.max_files {
+                    return Err(self.exceeded());
                 }
                 std::fs::create_dir_all(dest)?;
+                if self.archive && std::fs::symlink_metadata(&target).is_ok() {
+                    target = unused(&target)?;
+                }
                 let mut from = std::fs::File::open(e.path())?;
                 let mut to = std::fs::OpenOptions::new()
                     .write(true)
@@ -459,4 +564,29 @@ impl Copy {
         }
         Ok(())
     }
+}
+
+fn is_apple_double(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|()| magic == APPLE_DOUBLE)
+}
+
+/// `target` with `_2`, `_3`, ... before its extension: the first name not
+/// yet taken.
+fn unused(target: &Path) -> Result<PathBuf> {
+    let stem = target
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let ext = target
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (2..1000)
+        .map(|n| target.with_file_name(format!("{stem}_{n}{ext}")))
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .ok_or_else(|| Error::Tool(format!("too many files named {}", target.display())))
 }

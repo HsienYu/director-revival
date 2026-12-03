@@ -2,10 +2,13 @@
 //! CDs (ISO 9660 for Windows, HFS for the Mac). An image is recognised by
 //! its content, mounted read-only and hidden with macOS's hdiutil into a
 //! fresh folder, and always detached again when [`Mounted`] is dropped.
-//! Files that look like discs but are not (a Toast burn project, a raw
-//! `.bin`, a StuffIt archive) are explained instead.
+//! Older formats (raw `.bin`/`.cue` CD images, Disk Copy 4.2 floppies) are
+//! recognised here and converted by [`crate::legacy`]; archives (StuffIt,
+//! BinHex, Compact Pro, zip) are recognised here and expanded by
+//! [`crate::archive`]. A Toast burn project is explained instead.
 
 use crate::error::{Error, Result};
+use crate::legacy;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +21,14 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 pub enum DiscKind {
     /// ISO 9660, HFS/HFS+, an Apple partition map or a UDIF `.dmg`.
     Image,
+    /// Raw 2352-byte CD sectors (`.bin`).
+    RawCd,
+    /// A CUE sheet naming a `.bin` next to it.
+    Cue,
+    /// A Disk Copy 4.2 floppy image.
+    DiskCopy42,
+    /// An archive `unar` expands, with its format's name ("StuffIt").
+    Archive(String),
     /// A Roxio Toast burn project: a list of files to burn, not their data.
     ToastProject,
     /// Recognised but not readable here, with the reason.
@@ -29,6 +40,14 @@ pub enum DiscKind {
 pub fn explain(kind: &DiscKind) -> String {
     match kind {
         DiscKind::Image => "a disc image".into(),
+        DiscKind::RawCd => "a raw CD image (.bin)".into(),
+        DiscKind::Cue => "a CUE sheet".into(),
+        DiscKind::DiskCopy42 => "a Disk Copy 4.2 image".into(),
+        DiscKind::Archive(format) => format!(
+            "This is a {format} archive. Expanding it needs the command line tool of The \
+             Unarchiver: install it with Homebrew (brew install unar), or expand the archive \
+             yourself and use what it contains."
+        ),
         DiscKind::ToastProject => "This is a Toast burn project: it lists the files that were burned to the \
             CD but holds none of their data. Use the folder that holds those files (or the disc image) instead."
             .into(),
@@ -55,21 +74,13 @@ pub fn detect(path: &Path) -> Result<DiscKind> {
     if at(&head, 0, b"TISO") {
         return Ok(DiscKind::ToastProject);
     }
-    if (at(&head, 0, b"SIT!") && at(&head, 10, b"rLau")) || at(&head, 0, b"StuffIt (c)") {
-        return Ok(DiscKind::Unsupported(
-            "This is a StuffIt archive. Expand it first (for example with The Unarchiver), then use \
-             what it contains."
-                .into(),
-        ));
+    if let Some(format) = archive_format(path, &head, len) {
+        return Ok(DiscKind::Archive(format.into()));
     }
     // raw 2352-byte sectors (.bin): the volume descriptor of sector 16
     let raw = 16 * 2352;
-    if at(&head, raw + 17, b"CD001") || at(&head, raw + 25, b"CD001") {
-        return Ok(DiscKind::Unsupported(
-            "This is a raw CD image (.bin, 2352-byte sectors), which cannot be opened directly yet. \
-             Convert it to an ISO image first."
-                .into(),
-        ));
+    if at(&head, raw + 17, b"CD001") || at(&head, raw + 25, b"CD001") || legacy::looks_raw(&head) {
+        return Ok(DiscKind::RawCd);
     }
     if at(&head, 16 * 2048 + 1, b"CD001")
         || at(&head, 1024, b"BD")
@@ -80,15 +91,46 @@ pub fn detect(path: &Path) -> Result<DiscKind> {
     {
         return Ok(DiscKind::Image);
     }
-    // Disk Copy 4.2: a Pascal name, then the magic 0x0100 at 0x52
-    if head.len() > 0x54 && (1..64).contains(&head[0]) && at(&head, 0x52, &[0x01, 0x00]) {
-        return Ok(DiscKind::Unsupported(
-            "This is an old Disk Copy 4.2 image, which cannot be opened yet. Convert it with \
-             Disk Utility first."
-                .into(),
-        ));
+    // Disk Copy 4.2: a Pascal name, sizes that fit the file, 0x0100 at 0x52
+    if legacy::parse_dc42(&head, len).is_ok() {
+        return Ok(DiscKind::DiskCopy42);
+    }
+    if legacy::looks_like_cue(&head, len) {
+        return Ok(DiscKind::Cue);
     }
     Ok(DiscKind::NotADisc)
+}
+
+/// The archive format `head` (the start of the file at `path`, `len` bytes
+/// long) is in, if `unar` should expand it.
+fn archive_format(path: &Path, head: &[u8], len: u64) -> Option<&'static str> {
+    if (at(head, 0, b"SIT!") && at(head, 10, b"rLau")) || at(head, 0, b"StuffIt (c)") {
+        return Some("StuffIt");
+    }
+    let marker = b"(This file must be converted with BinHex";
+    if head
+        .get(..head.len().min(2048))
+        .is_some_and(|h| h.windows(marker.len()).any(|w| w == marker))
+    {
+        return Some("BinHex");
+    }
+    if at(head, 0, b"PK\x03\x04") || at(head, 0, b"PK\x05\x06") {
+        return Some("zip");
+    }
+    // Compact Pro has no real signature: version 1, volume 1, a directory
+    // offset inside the file, and the .cpt extension
+    let cpt = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cpt"));
+    if cpt
+        && head.len() >= 8
+        && head[0] == 1
+        && head[1] == 1
+        && u64::from(u32::from_be_bytes([head[4], head[5], head[6], head[7]])) < len
+    {
+        return Some("Compact Pro");
+    }
+    None
 }
 
 /// One mounted volume of an image.
@@ -217,6 +259,17 @@ fn entities(xml: &str) -> Vec<Vec<(String, String)>> {
 
 /// Mount `image` read-only, hidden from the Finder, under a fresh folder.
 pub fn mount(image: &Path) -> Result<Mounted> {
+    mount_as(image, false)
+}
+
+/// [`mount`] for a raw disk image (a bare copy of a disk's blocks, such as
+/// the data of a Disk Copy 4.2 image), which hdiutil does not recognise by
+/// itself.
+pub fn mount_raw(image: &Path) -> Result<Mounted> {
+    mount_as(image, true)
+}
+
+fn mount_as(image: &Path, raw: bool) -> Result<Mounted> {
     // canonical, hence absolute: it starts with '/' and can never be read
     // as one of hdiutil's options
     let image = image.canonicalize()?;
@@ -241,8 +294,13 @@ pub fn mount(image: &Path) -> Result<Mounted> {
             "-noautoopen",
             "-noautofsck",
             "-plist",
-            "-mountrandom",
         ])
+        .args(if raw {
+            &["-imagekey", "diskimage-class=CRawDiskImage"][..]
+        } else {
+            &[][..]
+        })
+        .arg("-mountrandom")
         .arg(&root)
         .arg(&image)
         .stdin(Stdio::null())

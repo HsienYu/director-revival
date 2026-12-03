@@ -5,11 +5,15 @@
 //! One movie goes straight into the output folder; several go into
 //! `<out>/<stem>_<n>/`, with one viewer at the top covering all of them.
 
+use crate::archive::Unarchiver;
 use crate::container::{self, Embedded, EmbeddedKind};
 use crate::decompiler::Decompiler;
+use crate::disc::DiscKind;
 use crate::error::{Error, Result};
 use crate::export::{self, LinkContext, Options, Report};
+use crate::legacy;
 use crate::paths::safe_file_stem;
+use crate::scratch::Scratch;
 use crate::text;
 use crate::video::VideoConverter;
 use crate::viewer::{self, MovieExport};
@@ -80,6 +84,9 @@ pub struct MovieResult {
     /// The inputs its Lingo reacts to (when Lingo was restored); also
     /// written to `<dir>/controls.json`.
     pub controls: Option<crate::controls::Controls>,
+    /// Xtras and linked media it uses and whether the player supports them;
+    /// also written to `<dir>/compat.json`.
+    pub compat: Option<crate::compat::Report>,
 }
 
 impl MovieResult {
@@ -258,15 +265,16 @@ pub fn export_input(req: &Request) -> Result<Summary> {
         } else {
             req.out_dir.join(&rel_dir)
         };
-        let (outcome, lingo, movie_file, controls) = match container::extract(&c.data, e) {
+        let (outcome, lingo, movie_file, controls, compat) = match container::extract(&c.data, e) {
             Ok(bytes) => {
                 let movie_file =
                     save_movie(&dir, &format!("{label}.{}", e.kind.extension()), &bytes);
                 let (outcome, lingo) = export_one(&label, e, &bytes, &dir, req);
                 let controls = controls_for(&dir, &lingo, &bytes);
-                (outcome, lingo, movie_file, controls)
+                let compat = compat_for(&dir, &lingo, &bytes, &outcome);
+                (outcome, lingo, movie_file, controls, compat)
             }
-            Err(err) => (Err(err.to_string()), Lingo::Off, None, None),
+            Err(err) => (Err(err.to_string()), Lingo::Off, None, None, None),
         };
         movies.push(MovieResult {
             label,
@@ -276,6 +284,7 @@ pub fn export_input(req: &Request) -> Result<Summary> {
             lingo,
             movie_file,
             controls,
+            compat,
         });
     }
     let exported: Vec<MovieExport> = movies
@@ -407,6 +416,7 @@ pub fn export_project(req: &ProjectRequest) -> Result<Summary> {
                     lingo: Lingo::Off,
                     movie_file: None,
                     controls: None,
+                    compat: None,
                 });
                 continue;
             }
@@ -435,38 +445,40 @@ pub fn export_project(req: &ProjectRequest) -> Result<Summary> {
                 viewer: false,
                 linking: linking.clone(),
             };
-            let (outcome, lingo, movie_file, controls) = match container::extract(&c.data, e) {
-                Ok(bytes) => {
-                    let file_name = if standalone && found.len() == 1 {
-                        item.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    } else {
-                        format!("{label}.{}", e.kind.extension())
-                    };
-                    let movie_file = save_movie(&dir, &file_name, &bytes);
-                    if let Some(copy) = &movie_file {
-                        let rel = if standalone && found.len() == 1 {
-                            crate::play::movie_rel(&project.root, item)
+            let (outcome, lingo, movie_file, controls, compat) =
+                match container::extract(&c.data, e) {
+                    Ok(bytes) => {
+                        let file_name = if standalone && found.len() == 1 {
+                            item.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
                         } else {
-                            Some(safe_file_stem(&file_name))
+                            format!("{label}.{}", e.kind.extension())
                         };
-                        if let Some(rel) = rel {
-                            playable.push(crate::play::PlayMovie {
-                                source: item.clone(),
-                                rel,
-                                copy: copy.clone(),
-                                export_dir: dir.clone(),
-                            });
+                        let movie_file = save_movie(&dir, &file_name, &bytes);
+                        if let Some(copy) = &movie_file {
+                            let rel = if standalone && found.len() == 1 {
+                                crate::play::movie_rel(&project.root, item)
+                            } else {
+                                Some(safe_file_stem(&file_name))
+                            };
+                            if let Some(rel) = rel {
+                                playable.push(crate::play::PlayMovie {
+                                    source: item.clone(),
+                                    rel,
+                                    copy: copy.clone(),
+                                    export_dir: dir.clone(),
+                                });
+                            }
                         }
+                        let (outcome, lingo) = export_one(&label, e, &bytes, &dir, &sub);
+                        let controls = controls_for(&dir, &lingo, &bytes);
+                        let compat = compat_for(&dir, &lingo, &bytes, &outcome);
+                        (outcome, lingo, movie_file, controls, compat)
                     }
-                    let (outcome, lingo) = export_one(&label, e, &bytes, &dir, &sub);
-                    let controls = controls_for(&dir, &lingo, &bytes);
-                    (outcome, lingo, movie_file, controls)
-                }
-                Err(err) => (Err(err.to_string()), Lingo::Off, None, None),
-            };
+                    Err(err) => (Err(err.to_string()), Lingo::Off, None, None, None),
+                };
             movies.push(MovieResult {
                 rel_dir: label.clone(),
                 label,
@@ -475,6 +487,7 @@ pub fn export_project(req: &ProjectRequest) -> Result<Summary> {
                 lingo,
                 movie_file,
                 controls,
+                compat,
             });
         }
     }
@@ -506,23 +519,41 @@ pub fn export_project(req: &ProjectRequest) -> Result<Summary> {
     })
 }
 
-/// What the user gave: one file, a folder, or a disc image (mounted while
-/// this value lives).
+/// What the user gave: one file, a folder, a disc image (mounted while this
+/// value lives) or an archive (expanded into a temporary folder that lives
+/// as long as this value).
 #[derive(Debug)]
 pub enum Source {
     File(PathBuf),
     Folder(PathBuf),
     Disc {
+        /// The file the user gave (the `.iso`, `.bin`, `.cue`, `.image`).
         image: PathBuf,
         mounted: crate::disc::Mounted,
+        /// The converted image, for formats hdiutil cannot mount directly.
+        /// Declared after `mounted`, so it is removed after the detach.
+        scratch: Option<Scratch>,
+    },
+    Archive {
+        archive: PathBuf,
+        /// What the archive held.
+        folder: Scratch,
     },
 }
 
-/// Open `path` as the kind of source it is. A folder (but not an `.app`
-/// bundle) is a project; a disc image is mounted read-only; a Toast burn
-/// project, raw `.bin`, StuffIt archive or Disk Copy 4.2 image is refused
-/// with an explanation; anything else is a single file.
+/// Open `path` as the kind of source it is, with unar from its usual places
+/// (see [`open_source_with`]).
 pub fn open_source(path: &Path) -> Result<Source> {
+    open_source_with(path, crate::archive::Unarchiver::locate().as_ref())
+}
+
+/// Open `path` as the kind of source it is. A folder (but not an `.app`
+/// bundle) is a project; a disc image is mounted read-only; a raw `.bin`,
+/// a CUE sheet or a Disk Copy 4.2 image is converted into a temporary image
+/// first; an archive is expanded with `unar` (refused with how to get it if
+/// `unar` is `None`); a Toast burn project is refused with an explanation;
+/// anything else is a single file.
+pub fn open_source_with(path: &Path, unar: Option<&Unarchiver>) -> Result<Source> {
     let is_app = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("app"));
@@ -533,19 +564,89 @@ pub fn open_source(path: &Path) -> Result<Source> {
             Source::Folder(path.canonicalize()?)
         });
     }
-    match crate::disc::detect(path)? {
-        crate::disc::DiscKind::Image => Ok(Source::Disc {
+    let disc = |mounted, scratch| -> Result<Source> {
+        Ok(Source::Disc {
             image: path.canonicalize()?,
-            mounted: crate::disc::mount(path)?,
-        }),
-        crate::disc::DiscKind::NotADisc => Ok(Source::File(path.to_path_buf())),
+            mounted,
+            scratch,
+        })
+    };
+    match crate::disc::detect(path)? {
+        DiscKind::Image => disc(crate::disc::mount(path)?, None),
+        DiscKind::RawCd => {
+            let scratch = Scratch::new("revival-cd")?;
+            let iso = scratch.path().join("image.iso");
+            legacy::bin_to_iso(path, &iso)?;
+            disc(crate::disc::mount(&iso)?, Some(scratch))
+        }
+        DiscKind::Cue => {
+            let track = legacy::cue_data_track(path)?;
+            let scratch = Scratch::new("revival-cd")?;
+            let iso = scratch.path().join("image.iso");
+            legacy::convert_track(&track, &iso)?;
+            disc(crate::disc::mount(&iso)?, Some(scratch))
+        }
+        DiscKind::DiskCopy42 => {
+            let scratch = Scratch::new("revival-dc42")?;
+            let raw = scratch.path().join("disk.img");
+            legacy::dc42_to_raw(path, &raw)?;
+            let volume = legacy::mac_volume(&raw);
+            if volume == legacy::MacVolume::Mfs {
+                return Err(Error::Unsupported(
+                    "this Disk Copy image holds a 400K MFS disk (the Macintosh File System of \
+                     1984-1986), which current macOS cannot mount. Open it in an emulator such as \
+                     Mini vMac instead."
+                        .into(),
+                ));
+            }
+            match crate::disc::mount_raw(&raw) {
+                Ok(m) => disc(m, Some(scratch)),
+                Err(e) if volume == legacy::MacVolume::Hfs => Err(Error::Unsupported(format!(
+                    "this Disk Copy image holds an HFS (\"Mac OS Standard\") disk, which macOS \
+                     10.15 and later no longer mount ({e}). Open it in an emulator such as \
+                     Basilisk II instead."
+                ))),
+                Err(e) => Err(e),
+            }
+        }
+        DiscKind::Archive(format) => {
+            let Some(unar) = unar else {
+                return Err(Error::Unsupported(crate::disc::explain(
+                    &DiscKind::Archive(format),
+                )));
+            };
+            let folder = Scratch::new("revival-arc")?;
+            // unar's failures are about this input, not a decompiler
+            unar.extract(path, folder.path()).map_err(|e| match e {
+                Error::Tool(m) => {
+                    Error::Unsupported(format!("the {format} archive could not be expanded ({m})"))
+                }
+                other => other,
+            })?;
+            Ok(Source::Archive {
+                archive: path.canonicalize()?,
+                folder,
+            })
+        }
+        DiscKind::NotADisc => Ok(Source::File(path.to_path_buf())),
         other => Err(Error::Unsupported(crate::disc::explain(&other))),
     }
 }
 
 impl Source {
+    /// The temporary folder this source keeps (a converted image, or what
+    /// an archive held), removed when the source is dropped.
+    pub fn scratch(&self) -> Option<&Path> {
+        match self {
+            Source::Disc { scratch, .. } => scratch.as_ref().map(Scratch::path),
+            Source::Archive { folder, .. } => Some(folder.path()),
+            Source::File(_) | Source::Folder(_) => None,
+        }
+    }
+
     /// Export this source into `out_dir`: a file through [`export_input`],
-    /// a folder or disc through [`export_project`].
+    /// a folder, disc or archive through [`export_project`], named after
+    /// the file the user gave.
     pub fn export(
         &self,
         out_dir: &Path,
@@ -573,7 +674,7 @@ impl Source {
                 linking: linking.clone(),
             }),
             Source::Folder(root) => project(root, None),
-            Source::Disc { image, mounted } => {
+            Source::Disc { image, mounted, .. } => {
                 let volume = mounted.best().ok_or_else(|| {
                     Error::Unsupported(format!("{}: no readable volume", image.display()))
                 })?;
@@ -583,6 +684,14 @@ impl Source {
                     .to_string_lossy()
                     .into_owned();
                 project(volume, Some(&name))
+            }
+            Source::Archive { archive, folder } => {
+                let name = archive
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                project(folder.path(), Some(&name))
             }
         }
     }
@@ -642,4 +751,48 @@ fn controls_for(dir: &Path, lingo: &Lingo, bytes: &[u8]) -> Option<crate::contro
     let controls = crate::controls::analyse(&scripts, &names);
     let _ = std::fs::write(dir.join("controls.json"), controls.to_json());
     Some(controls)
+}
+
+/// The compatibility report of a movie, written to `<dir>/compat.json`:
+/// asset Xtras of its members, scripting Xtras in its restored Lingo (if
+/// any) and linked files that were not found.
+fn compat_for(
+    dir: &Path,
+    lingo: &Lingo,
+    bytes: &[u8],
+    outcome: &std::result::Result<Report, String>,
+) -> Option<crate::compat::Report> {
+    let mut assets = Vec::new();
+    if let Ok(movie) = crate::riff::Movie::parse(bytes)
+        && let Ok(members) = crate::cast::members(&movie)
+    {
+        // only Xtra members carry an Xtra name (QuickTime arrives as OLE)
+        for m in members.iter().filter(|m| {
+            matches!(
+                m.kind,
+                crate::cast::MemberKind::Xtra | crate::cast::MemberKind::Ole
+            )
+        }) {
+            if let Some(name) = crate::compat::xtra_name(m.specific) {
+                assets.push(name);
+            }
+        }
+    }
+    let scripts = if matches!(lingo, Lingo::Restored(_)) {
+        crate::controls::read_scripts(&dir.join("lingo"))
+    } else {
+        Vec::new()
+    };
+    let missing = outcome.as_ref().map_or(0, |r| {
+        r.rows
+            .iter()
+            .filter(|row| {
+                row.note.starts_with("linked file not found")
+                    || row.note.contains("matches") && row.note.starts_with("linked file")
+            })
+            .count()
+    });
+    let report = crate::compat::assess(&assets, &scripts, missing);
+    let _ = std::fs::write(dir.join("compat.json"), report.to_json());
+    Some(report)
 }

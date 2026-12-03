@@ -232,3 +232,29 @@ fn controls_reach_the_viewer_as_a_string_never_as_code() {
     assert!(js.contains("JSON.parse(m.controls)"), "parsed as data");
     std::fs::remove_dir_all(&out).unwrap();
 }
+
+#[test]
+fn the_viewer_shows_plain_controls_and_compatibility() {
+    let out = tempdir("compatview");
+    std::fs::write(
+        out.join("compat.json"),
+        "{\"summary\": \"not supported: flashComponent\", \"items\": []}",
+    )
+    .unwrap();
+    viewer::build(
+        &out,
+        "Compat",
+        &[MovieExport {
+            label: "m".into(),
+            dir: String::new(),
+            report: hostile_report(),
+        }],
+    )
+    .unwrap();
+    let data = std::fs::read_to_string(out.join("data.js")).unwrap();
+    assert!(data.contains("\"compat\":\""), "embedded as a JSON string");
+    let js = include_str!("../src/viewer/assets/viewer.js");
+    assert!(js.contains("JSON.parse(m.compat)"), "parsed as data");
+    assert!(js.contains("data.lines"), "plain lines shown");
+    std::fs::remove_dir_all(&out).unwrap();
+}
