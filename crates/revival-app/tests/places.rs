@@ -303,3 +303,55 @@ fn served_files_get_their_content_type() {
         assert_eq!(content_type(std::path::Path::new(name)), kind, "{name}");
     }
 }
+
+fn fresh(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("revival-trash-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.canonicalize().unwrap()
+}
+
+#[test]
+fn only_an_exports_own_folder_may_be_deleted() {
+    use revival_app::places::deletable_export;
+    let base = fresh("own");
+    let root = base.join("Director Revival");
+    let work = root.join("Work");
+    std::fs::create_dir_all(work.join("movie")).unwrap();
+    std::fs::create_dir_all(base.join("Private")).unwrap();
+    let source = base.join("Work.app");
+    let ok = |p: &std::path::Path| deletable_export(&root, p, &source, &[]);
+    assert_eq!(ok(&work).unwrap(), Some(work.clone()));
+    assert_eq!(ok(&root.join("Gone")).unwrap(), None, "already deleted");
+    // never the export root, something above or beside it, or a part of an export
+    assert!(ok(&root).is_err());
+    assert!(ok(&base).is_err());
+    assert!(ok(&base.join("Private")).is_err());
+    assert!(ok(&root.join("../Private")).is_err());
+    assert!(ok(&work.join("movie")).is_err());
+    // a link in the export root that leads out of it
+    std::os::unix::fs::symlink(base.join("Private"), root.join("Link")).unwrap();
+    assert!(ok(&root.join("Link")).is_err());
+    // not while it holds the original work, or another entry's export
+    assert!(deletable_export(&root, &work, &work.join("movie"), &[]).is_err());
+    assert!(deletable_export(&root, &work, &source, std::slice::from_ref(&work)).is_err());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn a_folder_moved_to_the_trash_is_gone_and_can_be_put_back() {
+    let base = fresh("move");
+    let dir = base.join("revival trash test");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    let there = revival_app::places::move_to_trash(&dir).unwrap();
+    assert!(!dir.exists());
+    assert_ne!(there, dir);
+    // take it out of the user's Trash again (may need Full Disk Access)
+    if std::fs::rename(&there, &dir).is_ok() {
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), b"a");
+    } else {
+        eprintln!("left in the Trash: {}", there.display());
+    }
+    std::fs::remove_dir_all(&base).unwrap();
+}

@@ -235,3 +235,64 @@ pub fn content_type(path: &Path) -> &'static str {
         _ => "application/octet-stream",
     }
 }
+
+/// The folder to delete for a library entry: `out_dir`, if it is a real
+/// folder directly inside the export root. `None` if it is already gone.
+/// Refused: the root itself, anything outside it or deeper in an export, a
+/// symlink, and a folder that holds the entry's original work (`source`) or
+/// is also used by another entry (`others`).
+pub fn deletable_export(
+    root: &Path,
+    out_dir: &Path,
+    source: &Path,
+    others: &[PathBuf],
+) -> std::io::Result<Option<PathBuf>> {
+    let meta = match std::fs::symlink_metadata(out_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let refuse = |why: &str| {
+        Err(std::io::Error::other(format!(
+            "{} was not deleted: {why}",
+            out_dir.display()
+        )))
+    };
+    let root = root.canonicalize()?;
+    let real = out_dir.canonicalize()?;
+    if !meta.is_dir() || real.parent() != Some(root.as_path()) {
+        return refuse("it is not a folder directly inside the export folder");
+    }
+    if is_inside(&real, source) {
+        return refuse("it holds the original work");
+    }
+    if others.iter().any(|o| is_inside(&real, o)) {
+        return refuse("another library entry uses it");
+    }
+    Ok(Some(real))
+}
+
+/// Move `path` to the user's Trash; returns where it is now.
+#[cfg(target_os = "macos")]
+pub fn move_to_trash(path: &Path) -> std::io::Result<PathBuf> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
+    let text = path
+        .to_str()
+        .ok_or_else(|| std::io::Error::other("the folder name is not valid text"))?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(text));
+    let mut now = None;
+    NSFileManager::defaultManager()
+        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut now))
+        .map_err(|e| std::io::Error::other(e.localizedDescription().to_string()))?;
+    Ok(now
+        .and_then(|u| u.path())
+        .map(|p| PathBuf::from(p.to_string()))
+        .unwrap_or_default())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn move_to_trash(_path: &Path) -> std::io::Result<PathBuf> {
+    Err(std::io::Error::other(
+        "the Trash is only supported on macOS",
+    ))
+}

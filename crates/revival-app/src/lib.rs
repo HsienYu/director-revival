@@ -139,6 +139,8 @@ pub struct ExportView {
     pub movies: Vec<MovieView>,
     pub incomplete: usize,
     pub lingo_available: bool,
+    /// Made while a tool was missing; exporting again repairs it.
+    pub outdated: bool,
     /// `<export>/site/` has been written.
     pub site: bool,
     /// `revival://` URL of the start movie of the playable layout
@@ -396,6 +398,7 @@ fn view_of(app: &tauri::AppHandle, e: &Entry, reused: bool) -> ExportView {
         movies,
         incomplete: e.incomplete,
         lingo_available: e.lingo_available,
+        outdated: e.made_without_tools(),
         site: e.out_dir.join("site").join("index.html").is_file(),
         play_url,
     }
@@ -464,6 +467,14 @@ fn run_export(
             .cloned()
     });
     if let Some(entry) = known {
+        // an export made before the tools were bundled lacks video or Lingo:
+        // repair it now, keeping the old one if that fails
+        if entry.made_without_tools() && entry.source_exists() {
+            drop(source);
+            if let Ok(view) = run_reexport(app, &entry.id) {
+                return Ok(view);
+            }
+        }
         return Ok(view_of(app, &entry, true));
     }
     // a folder keeps its whole name (no extension to drop)
@@ -588,7 +599,8 @@ fn preview_site(window: tauri::Window, app: tauri::AppHandle, id: String) -> Res
     Ok(())
 }
 
-/// Forget an entry. Its export folder stays where it is.
+/// Remove an entry and move its export folder to the Trash. The original
+/// work is never touched. If the folder cannot be moved, the entry stays.
 #[tauri::command]
 fn remove_from_library(
     window: tauri::Window,
@@ -598,9 +610,21 @@ fn remove_from_library(
     require_main(&window)?;
     let state = app.state::<LibraryState>();
     let mut lib = state.lib.lock().map_err(|e| e.to_string())?;
-    if !lib.remove(&id) {
-        return Err("not in the library".into());
+    let entry = lib.by_id(&id).cloned().ok_or("not in the library")?;
+    let others: Vec<PathBuf> = lib
+        .entries
+        .iter()
+        .filter(|e| e.id != id)
+        .map(|e| e.out_dir.clone())
+        .collect();
+    let folder =
+        places::deletable_export(&export_root(&app)?, &entry.out_dir, &entry.source, &others)
+            .map_err(|e| e.to_string())?;
+    if let Some(folder) = folder {
+        places::move_to_trash(&folder)
+            .map_err(|e| format!("could not move the export to the Trash: {e}"))?;
     }
+    lib.remove(&id);
     save_library(&app, &lib)
 }
 

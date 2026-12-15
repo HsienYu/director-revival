@@ -3,8 +3,8 @@
 //! hostile files in Objective-C. So it runs like ProjectorRays and ffmpeg
 //! (see [`crate::decompiler`]):
 //!
-//! - only a trusted binary from a fixed place (`$REVIVAL_UNAR`, then
-//!   Homebrew's `/opt/homebrew/bin/unar` and `/usr/local/bin/unar`; never
+//! - only a trusted binary from a fixed place (`$REVIVAL_UNAR`, the copy
+//!   bundled with the app, then Homebrew's `/opt/homebrew/bin/unar` and `/usr/local/bin/unar`; never
 //!   `$PATH`);
 //! - inside the deny-by-default sandbox: it reads the system, its own binary
 //!   and a work directory holding a copy of the archive, writes only that
@@ -19,13 +19,16 @@
 //! those are left behind. Archives inside the archive are expanded once
 //! more, next to themselves; deeper ones stay files.
 
-use crate::decompiler::{Copy, Run, Watch, WorkDir, is_trusted_homebrew_binary, run_sandboxed};
+use crate::decompiler::{
+    Copy, Run, Watch, WorkDir, bundled_candidates, is_trusted_homebrew_binary, run_sandboxed,
+};
 use crate::error::{Error, Result};
 use crate::paths::safe_file_stem;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Where unar is looked for, after `$REVIVAL_UNAR`. Never `$PATH`.
+/// Where unar is looked for, after `$REVIVAL_UNAR` and the copy bundled with the
+/// app. Never `$PATH`.
 const CANDIDATES: &[&str] = &["/opt/homebrew/bin/unar", "/usr/local/bin/unar"];
 /// Default budget for everything expanded from one archive.
 const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -49,11 +52,13 @@ impl Unarchiver {
         })
     }
 
-    /// A trusted unar from `$REVIVAL_UNAR` or the fixed candidates.
+    /// A trusted unar: `$REVIVAL_UNAR`, the bundled one, then Homebrew's.
     pub fn locate() -> Option<Self> {
         let env = std::env::var_os("REVIVAL_UNAR").map(PathBuf::from);
-        let fixed: Vec<&Path> = CANDIDATES.iter().map(Path::new).collect();
-        Self::locate_from(env.as_deref(), &fixed)
+        let mut list = bundled_candidates(std::env::current_exe().ok().as_deref(), "unar");
+        list.extend(CANDIDATES.iter().map(PathBuf::from));
+        let list: Vec<&Path> = list.iter().map(PathBuf::as_path).collect();
+        Self::locate_from(env.as_deref(), &list)
     }
 
     /// `explicit` if given (and trusted), otherwise the first trusted

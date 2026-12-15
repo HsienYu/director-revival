@@ -224,6 +224,39 @@ impl Entry {
         found
     }
 
+    /// True if this export lacks something only because a tool was missing
+    /// or could not start (video without ffmpeg, Lingo without a working
+    /// ProjectorRays), as with versions that did not bundle them. Exporting
+    /// again repairs it; a failure with another cause would only repeat.
+    pub fn made_without_tools(&self) -> bool {
+        use std::io::Read;
+        if !self.lingo_available
+            || self
+                .movies
+                .iter()
+                .any(|m| m.lingo.starts_with("failed") && m.lingo.contains("dyld"))
+        {
+            return true;
+        }
+        let Ok(root) = self.out_dir.canonicalize() else {
+            return false;
+        };
+        self.movies.iter().any(|m| {
+            if !(m.rel_dir.is_empty() || plain_segment(&m.rel_dir)) {
+                return false;
+            }
+            let Ok(file) = root.join(&m.rel_dir).join("manifest.csv").canonicalize() else {
+                return false;
+            };
+            let mut text = Vec::new();
+            file.starts_with(&root)
+                && std::fs::File::open(&file)
+                    .and_then(|f| f.take(16 << 20).read_to_end(&mut text))
+                    .is_ok()
+                && String::from_utf8_lossy(&text).contains("ffmpeg was not found")
+        })
+    }
+
     pub fn source_exists(&self) -> bool {
         self.source.exists()
     }

@@ -19,23 +19,35 @@ source "$ENV_FILE"
 security find-identity -v -p codesigning | grep -qF "\"$APPLE_SIGNING_IDENTITY\"" \
   || { echo "signing identity not found in the Keychain" >&2; exit 1; }
 
-# 1. the ProjectorRays sidecar (static, system libraries only)
+# 1. the bundled tools: ffmpeg, unar and ProjectorRays (system libraries only)
+[ -x vendor/media-tools/bin/unar ] || scripts/build_media_tools.sh
 [ -x vendor/projectorrays/bin/projectorrays ] || scripts/build_projectorrays.sh
-mkdir -p crates/revival-app/binaries
-cp vendor/projectorrays/bin/projectorrays crates/revival-app/binaries/projectorrays-aarch64-apple-darwin
+mkdir -p crates/revival-app/binaries/licenses
+for bin in vendor/projectorrays/bin/projectorrays vendor/media-tools/bin/ffmpeg vendor/media-tools/bin/unar; do
+  scripts/check_portable.sh "$bin"
+  cp "$bin" "crates/revival-app/binaries/$(basename "$bin")-aarch64-apple-darwin"
+done
+cp vendor/media-tools/licenses/* vendor/projectorrays/bin/LICENSE-ProjectorRays crates/revival-app/binaries/licenses/
 
 # 1b. the dirplayer-rs player for "Play" (GPL-3.0; built from source, pinned)
 [ -f crates/revival-app/ui/vendor/dirplayer-polyfill.js ] || scripts/build_dirplayer.sh
 
+# no personal build paths in a binary that other people get
+export RUSTFLAGS="--remap-path-prefix=$ROOT=/build --remap-path-prefix=$HOME=/home"
 # 2. build and sign (Tauri signs the app and the sidecar with the hardened runtime)
 (cd crates/revival-app && APPLE_SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY" \
   ../../vendor/tools/bin/cargo-tauri build --bundles app,dmg)
 APP="target/release/bundle/macos/Director Revival.app"
 DMG=$(ls -t target/release/bundle/dmg/*.dmg | head -1)
 
+for bin in "$APP"/Contents/MacOS/*; do
+  n=$(strings -a "$bin" | grep -cF "$HOME" || true)
+  [ "$n" = 0 ] || { echo "$bin contains $n personal paths" >&2; exit 1; }
+done
 # 3. verify signatures before submitting
 codesign --verify --deep --strict --verbose=2 "$APP"
-for bin in "$APP/Contents/MacOS/revival-app" "$APP/Contents/MacOS/projectorrays"; do
+scripts/check_portable.sh "$APP"/Contents/MacOS/*
+for bin in "$APP"/Contents/MacOS/*; do
   # capture first: `grep -q` closing the pipe early would fail the pipeline under pipefail
   info=$(codesign -dv --verbose=2 "$bin" 2>&1)
   [[ "$info" == *"(runtime)"* ]] || { echo "no hardened runtime on $bin" >&2; exit 1; }

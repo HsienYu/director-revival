@@ -45,7 +45,8 @@ pub fn explain(kind: &DiscKind) -> String {
         DiscKind::DiskCopy42 => "a Disk Copy 4.2 image".into(),
         DiscKind::Archive(format) => format!(
             "This is a {format} archive. Expanding it needs the command line tool of The \
-             Unarchiver: install it with Homebrew (brew install unar), or expand the archive \
+             Unarchiver: it comes with the app; for the command line tool, run scripts/build_media_tools.sh or \
+             install it with Homebrew (brew install unar). Or expand the archive \
              yourself and use what it contains."
         ),
         DiscKind::ToastProject => "This is a Toast burn project: it lists the files that were burned to the \

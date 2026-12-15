@@ -176,3 +176,28 @@ fn homebrew_style_admin_group_folders_are_accepted_others_not() {
         "staff group-writable"
     );
 }
+
+#[test]
+fn bundled_tools_come_before_homebrew() {
+    use revival_core::decompiler::bundled_candidates;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmp("bundle");
+    let macos = dir.join("Some App.app/Contents/MacOS");
+    let brew = dir.join("brew");
+    for d in [&macos, &brew] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("ffmpeg"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(d.join("ffmpeg"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let exe = macos.join("revival-app");
+    let mut list = bundled_candidates(Some(&exe), "ffmpeg");
+    list.push(brew.join("ffmpeg"));
+    let refs: Vec<&Path> = list.iter().map(PathBuf::as_path).collect();
+    let found = VideoConverter::locate_from(None, &refs).unwrap();
+    assert_eq!(found.binary, macos.join("ffmpeg"));
+    // a tampered (world-writable) bundled tool is passed over
+    std::fs::set_permissions(macos.join("ffmpeg"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let found = VideoConverter::locate_from(None, &refs).unwrap();
+    assert_eq!(found.binary, brew.join("ffmpeg"));
+    assert!(bundled_candidates(None, "ffmpeg").is_empty());
+}

@@ -212,7 +212,7 @@ fn export_all(io: &Io) -> Result<usize, String> {
     };
     if io.linked && io.video && video.is_none() {
         eprintln!(
-            "revival: note: linked video will not be converted: no trusted ffmpeg (install it with Homebrew or set REVIVAL_FFMPEG)"
+            "revival: note: linked video will not be converted: no trusted ffmpeg (run scripts/build_media_tools.sh, install it with Homebrew, or set REVIVAL_FFMPEG)"
         );
     }
     // a file, a folder (one project) or a disc image (mounted read-only

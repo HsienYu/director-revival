@@ -2689,8 +2689,9 @@ dependencies = [
 
 [[package]]
 name = "revival-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "objc2-foundation",
  "revival-core",
  "serde",
  "serde_json",
@@ -2702,14 +2703,14 @@ dependencies = [
 
 [[package]]
 name = "revival-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "revival-core",
 ]
 
 [[package]]
 name = "revival-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "encoding_rs",
  "png 0.17.16",

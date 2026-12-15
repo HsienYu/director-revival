@@ -167,7 +167,7 @@
           .then(function () { setBusy(false); });
       }));
     }
-    actions.appendChild(confirmButton("Remove from Library", "Remove? (files stay)", function () {
+    actions.appendChild(confirmButton("Remove from Library", "Move export to Trash?", function () {
       invoke("remove_from_library", { id: view.id }).then(function () {
         if (cards[view.id]) { cards[view.id].remove(); delete cards[view.id]; }
       }, report);
@@ -176,6 +176,9 @@
     card.appendChild(siteNote);
     if (view.source_missing) {
       card.appendChild(el("p", "note", "The original file is no longer at " + view.source + ", so it cannot be exported again. The export still plays."));
+    }
+    if (view.outdated && !view.source_missing) {
+      card.appendChild(el("p", "note bad", "This export was made without the video or Lingo tools, so it may not play. Use Re-export to repair it."));
     }
     if (!view.lingo_available) {
       card.appendChild(el("p", "note", "ProjectorRays was not found, so Lingo was not restored and compressed Shockwave movies cannot be exported."));

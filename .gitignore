@@ -41,3 +41,4 @@ crates/revival-app/gen/
 crates/revival-app/binaries/
 vendor/dirplayer/
 crates/revival-app/ui/vendor/
+vendor/media-tools/

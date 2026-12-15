@@ -4,7 +4,7 @@ The logic the app runs is tested automatically: the export pipeline (`crates/rev
 
 ## Build
 
-`scripts/build_app.sh` builds, signs (Developer ID Application, hardened runtime), notarizes (the Keychain profile named in `app-signing.env`), staples and runs `spctl`. Output: `target/release/bundle/dmg/Director Revival_0.1.0_aarch64.dmg`.
+`scripts/build_app.sh` builds, signs (Developer ID Application, hardened runtime), notarizes (the Keychain profile named in `app-signing.env`), staples and runs `spctl`. Output: `target/release/bundle/dmg/Director Revival_0.2.0_aarch64.dmg`.
 
 ## Checks
 
@@ -20,7 +20,8 @@ The logic the app runs is tested automatically: the export pipeline (`crates/rev
 | 8 | Quit and reopen | Opens normally |
 | 9 | After step 8 | The library lists Vigilance 1.0 without adding it again; Play works |
 | 10 | Re-export (click twice) | The spinner runs; the folder keeps its name `Vigilance 1.0`; no `(2)` and no hidden `.reexport` folder remain |
-| 11 | Remove from Library (click twice), then quit and reopen | The card is gone and stays gone; the folder is still in Documents |
+| 11 | Remove from Library (click twice), then quit and reopen | The card is gone and stays gone; its folder is in the Trash, the original work is untouched |
+| 11b | On a Mac without Homebrew, drop the Multilingue folder and `Le_Papillon.sit` | Both export; Play shows the videos with voice and music |
 | 12 | Export Static Site, then Preview Site | The browser opens http://127.0.0.1:<port>/; the page lists the movie; clicking it plays it with correct text |
 | 12b | In the previewed site, move the pointer to the top edge; try Fit, Fill, 1:1 and Full Screen; click a pedestrian in each | The toolbar appears only near the top; the stage scales; clicks hit what is under the pointer |
 | 14 | Drop the folder `samples/Multilingue` | One card "Multilingue" with Menu, Papillon and Titre; Papillon shows 69 linked media exported; Open Viewer plays a linked sound (WAV) and a video (MP4) |

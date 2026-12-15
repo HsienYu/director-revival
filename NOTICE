@@ -16,10 +16,19 @@ Third-party code and knowledge used by this project:
   a ProjectorRays binary is distributed with this tool, its source is available
   at the URL above (commit 6f9bcebf626b43719abe2affcbbcb041d154d666).
   scripts/build_projectorrays.sh links mpg123 (LGPL-2.1,
-  https://www.mpg123.de) statically into that binary. Before such a binary
-  is distributed, the LGPL relinking obligation must be met (ship the object
-  files or link mpg123 dynamically); the binary is currently built locally
-  only.
+  https://www.mpg123.de) statically into that binary. Binary
+  releases come with the complete sources and build scripts, so it can be
+  rebuilt and relinked with a changed mpg123.
+
+- The app bundles these programs, run as separate sandboxed processes and
+  built by scripts/build_media_tools.sh from unmodified sources (unar's Xcode
+  project is changed to link libc++ instead of libstdc++):
+  - FFmpeg 9.1 (https://ffmpeg.org) with x264 (https://www.videolan.org/developers/x264.html,
+    commit b35605ace3ddf7c1a5d67a2eb553f034aef41d55), GPL-2.0-or-later;
+  - unar 1.10.8 (https://github.com/MacPaw/XADMaster) with universal-detector
+    1.1, LGPL-2.1-or-later.
+  Their licences are in the app's Contents/Resources/licenses. Each binary
+  release carries their sources in a third-party-sources archive.
 
 - The built-in palette tables in crates/revival-core/src/palette_tables.rs
   are derived (by crates/revival-core/examples/gen_palettes.rs) from
@@ -30,8 +39,8 @@ Third-party code and knowledge used by this project:
   (https://github.com/igorlira/dirplayer-rs, commit
   68376fbb4494a6bbad4c70081ecdcb99814a74c9), GNU GPL-3.0, built from source by
   scripts/build_dirplayer.sh into crates/revival-app/ui/vendor/ and embedded
-  in the app. An app build that includes it is subject to the GPL-3.0; the
-  tool is private and not distributed (user decision, 2026-12-02).
+  in the app. An app build that includes it is subject to the GPL-3.0;
+  its source is this repository, the commit above and the patches below.
   Modified by the patches in patches/dirplayer/, applied in order:
   0001-page-scale-mode.patch (page-driven Fit, Fill and 1:1) and
   0002-quicktime-video.patch (QuickTime video members drawn from page-decoded

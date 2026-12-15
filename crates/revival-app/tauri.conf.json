@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Director Revival",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "local.directorrevival.app",
   "build": {
     "frontendDist": "ui"
@@ -39,8 +39,15 @@
       "icons/icon.png"
     ],
     "externalBin": [
-      "binaries/projectorrays"
+      "binaries/projectorrays",
+      "binaries/ffmpeg",
+      "binaries/unar"
     ],
+    "resources": {
+      "binaries/licenses/": "licenses/",
+      "../../NOTICE": "licenses/NOTICE.txt",
+      "../../LICENSE": "licenses/LICENSE.txt"
+    },
     "macOS": {
       "minimumSystemVersion": "13.0",
       "hardenedRuntime": true

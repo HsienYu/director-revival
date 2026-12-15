@@ -149,6 +149,17 @@ pub fn is_trusted_homebrew_binary(path: &Path) -> bool {
     trusted_binary(path, true)
 }
 
+/// Where a tool shipped with the program `exe` is: next to it (in the app
+/// bundle's `Contents/MacOS`), or in the development `vendor/` folder.
+pub fn bundled_candidates(exe: Option<&Path>, name: &str) -> Vec<PathBuf> {
+    exe.and_then(Path::parent).map_or_else(Vec::new, |dir| {
+        vec![
+            dir.join(name),
+            dir.join("../../vendor/media-tools/bin").join(name),
+        ]
+    })
+}
+
 fn trusted_binary(path: &Path, admin_group_ok: bool) -> bool {
     #[cfg(unix)]
     {

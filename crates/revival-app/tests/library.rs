@@ -377,3 +377,32 @@ fn le_papillon_as_stuffit_and_as_its_projector_is_one_work() {
         content_key(&projector, None).unwrap()
     );
 }
+
+#[test]
+fn an_export_made_without_the_bundled_tools_is_outdated() {
+    let root = tmp("outdated");
+    let dir = export(&root, "Work");
+    let mut e = entry(&dir, FP);
+    assert!(!e.made_without_tools(), "no manifest, nothing known");
+    std::fs::write(dir.join("manifest.csv"), "a.mov,failed,some other reason\n").unwrap();
+    assert!(!e.made_without_tools());
+    std::fs::write(
+        dir.join("manifest.csv"),
+        "a.mov,failed,video not converted: ffmpeg was not found\n",
+    )
+    .unwrap();
+    assert!(e.made_without_tools());
+    std::fs::remove_file(dir.join("manifest.csv")).unwrap();
+    e.movies[0].lingo = "failed: ProjectorRays: dyld: Symbol not found".into();
+    assert!(e.made_without_tools(), "a tool built for a newer macOS");
+    e.movies[0].lingo = "failed: not a movie".into();
+    assert!(!e.made_without_tools(), "a real failure would only repeat");
+    e.lingo_available = false;
+    assert!(e.made_without_tools());
+    // a folder name that leads elsewhere is not read
+    let mut evil = entry(&dir, FP);
+    let outside = tmp("outdatedx");
+    std::fs::write(outside.join("manifest.csv"), "ffmpeg was not found").unwrap();
+    evil.movies[0].rel_dir = outside.to_string_lossy().into_owned();
+    assert!(!evil.made_without_tools());
+}

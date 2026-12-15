@@ -7,12 +7,15 @@
 //! the input, write only that work directory, with no network; killed on
 //! timeout. The result is copied out without overwriting anything.
 
-use crate::decompiler::{Run, WorkDir, is_trusted_homebrew_binary, run_sandboxed};
+use crate::decompiler::{
+    Run, WorkDir, bundled_candidates, is_trusted_homebrew_binary, run_sandboxed,
+};
 use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Where ffmpeg is looked for, after `$REVIVAL_FFMPEG`. Never `$PATH`.
+/// Where ffmpeg is looked for, after `$REVIVAL_FFMPEG` and the copy bundled with the
+/// app. Never `$PATH`.
 const CANDIDATES: &[&str] = &["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"];
 
 #[derive(Debug, Clone)]
@@ -45,11 +48,13 @@ impl VideoConverter {
         })
     }
 
-    /// A trusted ffmpeg from `$REVIVAL_FFMPEG` or the fixed candidates.
+    /// A trusted ffmpeg: `$REVIVAL_FFMPEG`, the bundled one, then Homebrew's.
     pub fn locate() -> Option<Self> {
         let env = std::env::var_os("REVIVAL_FFMPEG").map(PathBuf::from);
-        let fixed: Vec<&Path> = CANDIDATES.iter().map(Path::new).collect();
-        Self::locate_from(env.as_deref(), &fixed)
+        let mut list = bundled_candidates(std::env::current_exe().ok().as_deref(), "ffmpeg");
+        list.extend(CANDIDATES.iter().map(PathBuf::from));
+        let list: Vec<&Path> = list.iter().map(PathBuf::as_path).collect();
+        Self::locate_from(env.as_deref(), &list)
     }
 
     /// `explicit` if given (and trusted), otherwise the first trusted
